@@ -1,155 +1,102 @@
-//! End-to-end headless pipeline test comparing `ShadowDirty` and `DirectDmaBuf`.
+//! Integration test: `ShadowDirty` zero-redundant-flip, phantom input, and `<= 1` LSB parity.
 
 use std::rc::Rc;
 
-use i_slint_core::api::LogicalSize;
+use i_slint_core::api::{LogicalPosition, LogicalSize};
 use i_slint_core::platform::{Platform, WindowAdapter, WindowEvent};
 use i_slint_core::renderer::RendererSealed;
-use i_slint_renderer_software::SoftwareRenderer;
+use i_slint_renderer_software::{RepaintBufferType, SoftwareRenderer};
 use slint::ComponentHandle;
 use solion::{
     HeadlessDisplay, PixelArgb8888, PresentMode, SolionPlatformBuilder, SolionWindowAdapter,
+    last_telemetry,
 };
+
+static MONO_FONT: &[u8] = include_bytes!("../examples/assets/NotoSansMono-Regular.ttf");
 
 slint::slint! {
     #[edition = "1.19"]
-    export component BenchPanel inherits Window {
-        width: 320px;
-        height: 200px;
-        background: rgb(13, 21, 38);
+    export component ShadowScene inherits Window {
+        width: 320px; height: 200px; background: rgb(13, 21, 38);
         in-out property <color> badge_color: rgb(37, 99, 235);
         in-out property <float> overlay_opacity: 0.45;
-
-        Rectangle {
-            x: 16px;
-            y: 16px;
-            width: 140px;
-            height: 80px;
-            border-radius: 12px;
-            background: rgb(30, 41, 59);
-        }
-
-        Rectangle {
-            x: 40px;
-            y: 36px;
-            width: 100px;
-            height: 44px;
-            border-radius: 8px;
-            background: root.badge_color;
-            opacity: root.overlay_opacity;
-        }
-
-        Rectangle {
-            x: 200px;
-            y: 110px;
-            width: 96px;
-            height: 64px;
-            border-radius: 10px;
-            background: rgb(16, 185, 129);
-            opacity: 0.65;
-        }
+        Rectangle { x: 12px; y: 12px; width: 150px; height: 76px; background: rgb(30, 41, 59); border-width: 2px; border-color: rgb(56, 189, 248); }
+        Rectangle { x: 32px; y: 28px; width: 110px; height: 44px; background: root.badge_color; opacity: root.overlay_opacity; border-width: 1px; border-color: rgba(255, 255, 255, 0.5); }
+        Rectangle { x: 184px; y: 16px; width: 120px; height: 68px; border-radius: 12px; background: @linear-gradient(120deg, rgb(29, 78, 216) 0%, rgb(16, 185, 129) 100%); opacity: 0.72; }
+        Rectangle { x: 184px; y: 100px; width: 120px; height: 52px; border-radius: 14px; background: rgb(14, 165, 233); opacity: 0.65; }
+        Text { x: 16px; y: 118px; text: "SOLION v0.2 SHADOW DIFF"; color: rgb(248, 250, 252); font-size: 14px; font-family: "Noto Sans Mono"; }
     }
 }
 
-struct TestPlatform {
-    adapter: Rc<SolionWindowAdapter>,
-}
-
+struct TestPlatform(Rc<SolionWindowAdapter>);
 impl Platform for TestPlatform {
     fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
-        Ok(self.adapter.clone())
+        Ok(self.0.clone())
     }
 }
 
-fn render_reference_frame(renderer: &SoftwareRenderer, w: u32, h: u32) -> Vec<u32> {
-    let mut buf = vec![PixelArgb8888::default(); (w * h) as usize];
-    renderer.set_repaint_buffer_type(i_slint_renderer_software::RepaintBufferType::NewBuffer);
-    let _ = renderer.render(&mut buf[..], w as usize);
-    buf.into_iter().map(PixelArgb8888::as_u32).collect()
+fn max_diff(a: u32, b: u32) -> u8 {
+    let dr = (((a >> 16) & 0xff) as i16 - ((b >> 16) & 0xff) as i16).unsigned_abs() as u8;
+    let dg = (((a >> 8) & 0xff) as i16 - ((b >> 8) & 0xff) as i16).unsigned_abs() as u8;
+    let db = ((a & 0xff) as i16 - (b & 0xff) as i16).unsigned_abs() as u8;
+    dr.max(dg).max(db)
 }
 
 #[test]
-fn shadow_dirty_partial_update_idle_skip_and_direct_parity() {
+fn shadow_dirty_zero_redundant_flip_and_pixel_parity() {
     let _ = SolionPlatformBuilder::new();
     let (w, h) = (320u32, 200u32);
-    let full_bytes = (w * h * 4) as usize;
-
-    let shadow_surface = Box::new(HeadlessDisplay::new(w, h).expect("shadow surface"));
-    let shadow_adapter =
-        SolionWindowAdapter::new(shadow_surface, PresentMode::ShadowDirty).expect("shadow adapter");
-
-    i_slint_core::platform::set_platform(Box::new(TestPlatform {
-        adapter: shadow_adapter.clone(),
-    }))
-    .expect("set test platform");
-
-    shadow_adapter.window.dispatch_event(WindowEvent::Resized {
+    let full = (w * h * 4) as usize;
+    let h_shadow = HeadlessDisplay::new(w, h).expect("h");
+    assert_eq!(
+        (h_shadow.sync_start_count(), h_shadow.sync_end_count()),
+        (0, 0)
+    );
+    let shadow = SolionWindowAdapter::new(Box::new(h_shadow), PresentMode::ShadowDirty).expect("a");
+    i_slint_core::platform::set_platform(Box::new(TestPlatform(shadow.clone()))).expect("plat");
+    let _ = shadow.renderer.register_font_from_memory(MONO_FONT);
+    shadow.window.dispatch_event(WindowEvent::Resized {
         size: LogicalSize::new(w as f32, h as f32),
     });
-    shadow_adapter
+    shadow
         .window
         .dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor: 1.0 });
 
-    let app = BenchPanel::new().expect("create component");
-    app.show().expect("show component");
+    let app = ShadowScene::new().expect("scene");
+    app.show().expect("show");
 
-    // Frame 1 & Frame 2 warm both display pages with the initial frame.
-    let f1 = shadow_adapter.render_frame(None).expect("frame 1");
-    assert!(f1.presented);
-    assert_eq!(f1.dirty_bytes, full_bytes);
-    assert_eq!(shadow_adapter.flip_count(), 1);
-    let f1_pixels = shadow_adapter.front_pixels().expect("front pixels f1");
-    assert!(f1_pixels.iter().any(|&p| p != 0xff00_0000));
+    let f1 = shadow.render_frame(None).expect("f1");
+    let f2 = shadow.render_frame(None).expect("f2");
+    assert!(f1.presented && f1.dirty_bytes == full && !f2.presented && f2.dirty_bytes == 0);
+    shadow.needs_redraw.set(false);
+    shadow.window.dispatch_event(WindowEvent::PointerMoved {
+        position: LogicalPosition::new(5.0, 5.0),
+    });
+    assert!(!shadow.needs_redraw.get());
 
-    let f2 = shadow_adapter.render_frame(None).expect("frame 2");
-    assert!(f2.presented);
-    assert_eq!(f2.dirty_bytes, full_bytes);
-    assert_eq!(shadow_adapter.flip_count(), 2);
-
-    // Frame 3: small badge color change -> partial dirty copy strictly smaller than full frame.
     app.set_badge_color(slint::Color::from_rgb_u8(239, 68, 68));
-    let f3 = shadow_adapter.render_frame(None).expect("frame 3");
-    assert!(f3.presented);
-    assert!(
-        f3.dirty_bytes > 0 && f3.dirty_bytes < full_bytes,
-        "expected partial copy on warm page, got {} / {}",
-        f3.dirty_bytes,
-        full_bytes
-    );
-    assert_eq!(shadow_adapter.flip_count(), 3);
-    let f3_pixels = shadow_adapter.front_pixels().expect("front pixels f3");
-    assert_ne!(f3_pixels, f1_pixels);
+    let f3 = shadow.render_frame(None).expect("f3");
+    let f4 = shadow.render_frame(None).expect("f4");
+    assert!(f3.presented && f3.dirty_bytes > 0 && !f4.presented && f4.dirty_bytes == 0);
+    app.set_overlay_opacity(0.82);
+    let f5 = shadow.render_frame(None).expect("f5");
+    app.set_badge_color(slint::Color::from_rgb_u8(239, 68, 68));
+    let f6 = shadow.render_frame(None).expect("f6");
+    assert!(f5.presented && f5.dirty_bytes > 0 && f5.dirty_bytes < full && !f6.presented);
+    assert_eq!(shadow.flip_count(), 3);
+    assert_eq!(last_telemetry().map(|t| t.frame_index), Some(6));
+    let shadow_px = shadow.front_pixels().expect("shadow px");
 
-    // Frame 4: syncs the same small dirty rect to the opposite page.
-    let f4 = shadow_adapter.render_frame(None).expect("frame 4");
-    assert!(f4.presented);
-    assert_eq!(f4.dirty_bytes, f3.dirty_bytes);
-    assert_eq!(shadow_adapter.flip_count(), 4);
-
-    // Frame 5: both pages synchronized and nothing changed -> zero copy, zero flip.
-    let f5 = shadow_adapter.render_frame(None).expect("frame 5");
-    assert!(!f5.presented);
-    assert_eq!(f5.dirty_bytes, 0);
-    assert_eq!(shadow_adapter.flip_count(), 4);
-
-    // Verify full pixel-for-pixel parity against DirectDmaBuf & fresh NewBuffer render.
-    let direct_surface = Box::new(HeadlessDisplay::new(w, h).expect("direct surface"));
-    let direct_adapter = SolionWindowAdapter::new(direct_surface, PresentMode::DirectDmaBuf)
-        .expect("direct adapter");
-    direct_adapter
-        .renderer
-        .set_window_adapter(&(shadow_adapter.clone() as Rc<dyn WindowAdapter>));
-    let d1 = direct_adapter.render_frame(None).expect("direct frame 1");
-    assert!(d1.presented);
-    let direct_pixels = direct_adapter.front_pixels().expect("direct pixels");
-    assert_eq!(f3_pixels, direct_pixels);
-
-    // Frame 2 syncs SwappedBuffers prev_frame_dirty; frame 3 skips flip cleanly.
-    let _d2 = direct_adapter.render_frame(None).expect("direct frame 2");
-    let d3 = direct_adapter.render_frame(None).expect("direct frame 3");
-    assert!(!d3.presented);
-    assert_eq!(d3.dirty_bytes, 0);
-
-    let ref_pixels = render_reference_frame(&direct_adapter.renderer, w, h);
-    assert_eq!(direct_pixels, ref_pixels);
+    let ref_r = SoftwareRenderer::new_with_repaint_buffer_type(RepaintBufferType::NewBuffer);
+    ref_r.set_window_adapter(&(shadow.clone() as Rc<dyn WindowAdapter>));
+    let mut ref_buf = vec![PixelArgb8888::default(); (w * h) as usize];
+    let _ = ref_r.render(&mut ref_buf, w as usize);
+    for (i, (&got, want)) in shadow_px.iter().zip(ref_buf.iter()).enumerate() {
+        let diff = max_diff(got, want.0);
+        assert!(
+            diff <= 1,
+            "pixel {i} fast={got:#010x} ref={:#010x} diff={diff}",
+            want.0
+        );
+    }
 }

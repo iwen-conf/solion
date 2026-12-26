@@ -1,224 +1,125 @@
-//! Zero-spin frame and timer deadline scheduler.
+//! Exact rational Bresenham 60.00 Hz frame pacer & nanosecond `ppoll` sleeper.
 
-use std::fmt;
-use std::time::{Duration, Instant};
-
-const NANOS_PER_MILLISECOND: u64 = 1_000_000;
-const DEFAULT_FRAME_PERIOD_NS: u64 = 16_666_667; // ~60 Hz
-const MAX_POLL_TIMEOUT_MS: u64 = i32::MAX as u64;
-
-/// Token proving a frame was started and must be finished exactly once.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct FrameToken;
-
-/// Scheduler state error.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SchedulerError {
-    FrameNotInFlight,
-}
-
-impl fmt::Display for SchedulerError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::FrameNotInFlight => f.write_str("frame token is not in flight"),
-        }
-    }
-}
-
-impl std::error::Error for SchedulerError {}
-
-/// Tracks redraw requests, active animations, and the next frame deadline.
 #[derive(Debug)]
-pub(crate) struct FrameScheduler {
-    frame_period_ns: u64,
-    last_frame_start_ns: Option<u64>,
-    next_frame_deadline_ns: Option<u64>,
-    pending_redraw: bool,
-    pending_animation: bool,
-    frame_in_flight: bool,
+pub(crate) struct FramePacer {
+    fps: u64,
+    period_ns: u64,
+    rem_step: u64,
+    rem_acc: u64,
+    next_ns: Option<u64>,
+    pending: bool,
 }
 
-impl Default for FrameScheduler {
-    fn default() -> Self {
-        Self::new(DEFAULT_FRAME_PERIOD_NS)
-    }
-}
-
-impl FrameScheduler {
-    /// Creates an idle scheduler pacing frames at `frame_period_ns`.
-    pub(crate) fn new(frame_period_ns: u64) -> Self {
+impl FramePacer {
+    pub(crate) fn with_fps(fps: u32) -> Self {
+        let fps = u64::from(fps.max(1));
         Self {
-            frame_period_ns: frame_period_ns.max(1),
-            last_frame_start_ns: None,
-            next_frame_deadline_ns: None,
-            pending_redraw: false,
-            pending_animation: false,
-            frame_in_flight: false,
+            fps,
+            period_ns: 1_000_000_000 / fps,
+            rem_step: 1_000_000_000 % fps,
+            rem_acc: 0,
+            next_ns: None,
+            pending: false,
         }
     }
 
-    /// Creates a scheduler paced for `target_fps` (defaults to 60 Hz when 0).
-    pub(crate) fn with_target_fps(target_fps: u32) -> Self {
-        if target_fps == 0 {
-            return Self::default();
-        }
-        Self::new(1_000_000_000 / u64::from(target_fps))
-    }
-
-    pub(crate) fn request_redraw(&mut self, now_ns: u64) {
-        self.pending_redraw = true;
-        self.reserve_next_frame(now_ns);
-    }
-
-    pub(crate) fn observe_animation(&mut self, now_ns: u64, active: bool) {
-        if active {
-            self.pending_animation = true;
-            self.reserve_next_frame(now_ns);
-        }
-    }
-
-    pub(crate) fn should_render(&self, now_ns: u64) -> bool {
-        if self.frame_in_flight || !self.has_pending_work() {
-            return false;
-        }
-        self.next_frame_deadline_ns
-            .map(|deadline| now_ns >= deadline)
-            .unwrap_or(true)
-    }
-
-    pub(crate) fn begin_frame(&mut self, now_ns: u64) -> Option<FrameToken> {
-        if !self.should_render(now_ns) {
-            return None;
-        }
-        self.pending_redraw = false;
-        self.pending_animation = false;
-        self.frame_in_flight = true;
-        self.last_frame_start_ns = Some(now_ns);
-        self.next_frame_deadline_ns = Some(now_ns.saturating_add(self.frame_period_ns));
-        Some(FrameToken)
-    }
-
-    pub(crate) fn finish_frame(
-        &mut self,
-        _token: FrameToken,
-        now_ns: u64,
-        animation_active: bool,
-        redraw_pending: bool,
-    ) -> Result<(), SchedulerError> {
-        if !self.frame_in_flight {
-            return Err(SchedulerError::FrameNotInFlight);
-        }
-        self.frame_in_flight = false;
-        if animation_active {
-            self.pending_animation = true;
-        }
-        if redraw_pending {
-            self.pending_redraw = true;
-        }
-        if self.has_pending_work() {
-            self.reserve_next_frame(now_ns);
+    fn next_step(&mut self) -> u64 {
+        self.rem_acc += self.rem_step;
+        if self.rem_acc >= self.fps {
+            self.rem_acc -= self.fps;
+            self.period_ns + 1
         } else {
-            self.next_frame_deadline_ns = None;
-        }
-        Ok(())
-    }
-
-    pub(crate) fn clear_deadline_if_idle(&mut self) {
-        if !self.frame_in_flight && !self.has_pending_work() {
-            self.next_frame_deadline_ns = None;
+            self.period_ns
         }
     }
 
-    pub(crate) fn next_frame_deadline_ns(&self) -> Option<u64> {
-        self.next_frame_deadline_ns
+    pub(crate) fn mark_pending(&mut self, on: bool) {
+        if on {
+            self.pending = true;
+        }
     }
 
-    fn has_pending_work(&self) -> bool {
-        self.pending_redraw || self.pending_animation
+    pub(crate) fn should_render(&self, now: u64) -> bool {
+        self.pending && self.next_ns.is_none_or(|d| now >= d)
     }
 
-    fn reserve_next_frame(&mut self, now_ns: u64) {
-        if self.next_frame_deadline_ns.is_some() {
+    pub(crate) fn on_rendered(&mut self, now: u64, more: bool) {
+        self.pending = more;
+        if !more {
+            self.next_ns = None;
+            self.rem_acc = 0;
             return;
         }
-        let Some(last_start) = self.last_frame_start_ns else {
-            return;
-        };
-        let deadline = last_start.saturating_add(self.frame_period_ns);
-        if now_ns < deadline {
-            self.next_frame_deadline_ns = Some(deadline);
-        }
+        let step = self.next_step();
+        self.next_ns = Some(match self.next_ns {
+            Some(d) if now < d.saturating_add(step) => d.saturating_add(step),
+            _ => {
+                self.rem_acc = 0;
+                now.saturating_add(self.period_ns)
+            }
+        });
+    }
+
+    pub(crate) fn poll_timeout_ns(&self, now: u64, timer_ns: Option<u64>) -> Option<u64> {
+        let f_ns = self.pending.then_some(self.next_ns).flatten();
+        let dl = match (timer_ns, f_ns) {
+            (Some(t), Some(f)) => Some(t.min(f)),
+            (a, b) => a.or(b),
+        }?;
+        Some(dl.saturating_sub(now))
     }
 }
 
-pub(crate) fn elapsed_nanos(origin: Instant) -> u64 {
-    origin.elapsed().as_nanos().min(u64::MAX as u128) as u64
-}
-
-pub(crate) fn duration_to_nanos(duration: Duration) -> u64 {
-    duration.as_nanos().min(u64::MAX as u128) as u64
-}
-
-pub(crate) fn calculate_poll_timeout_ms(
-    now_ns: u64,
-    next_timer_deadline_ns: Option<u64>,
-    next_frame_deadline_ns: Option<u64>,
-    default_timeout: Duration,
-) -> i32 {
-    let deadline = match (next_timer_deadline_ns, next_frame_deadline_ns) {
-        (Some(timer), Some(frame)) => Some(timer.min(frame)),
-        (Some(timer), None) => Some(timer),
-        (None, Some(frame)) => Some(frame),
-        (None, None) => None,
-    };
-
-    let timeout_ms = match deadline {
-        Some(deadline) if deadline <= now_ns => 0,
-        Some(deadline) => ceil_nanos_to_millis(deadline - now_ns),
-        None => ceil_nanos_to_millis(duration_to_nanos(default_timeout)),
-    };
-    timeout_ms.min(MAX_POLL_TIMEOUT_MS) as i32
-}
-
-fn ceil_nanos_to_millis(nanos: u64) -> u64 {
-    if nanos == 0 {
-        return 0;
+#[cfg(target_os = "linux")]
+pub(crate) fn wait_fds(fds: &mut [libc::pollfd], timeout_ns: Option<u64>) -> libc::c_int {
+    let ts = timeout_ns.map(|ns| libc::timespec {
+        tv_sec: (ns / 1_000_000_000) as _,
+        tv_nsec: (ns % 1_000_000_000) as _,
+    });
+    let ptr = ts
+        .as_ref()
+        .map_or(std::ptr::null(), |t| t as *const libc::timespec);
+    unsafe {
+        libc::ppoll(
+            fds.as_mut_ptr(),
+            fds.len() as libc::nfds_t,
+            ptr,
+            std::ptr::null(),
+        )
     }
-    let ms = nanos / NANOS_PER_MILLISECOND;
-    let rem = !nanos.is_multiple_of(NANOS_PER_MILLISECOND);
-    ms.saturating_add(u64::from(rem)).max(1)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn wait_fds(fds: &mut [libc::pollfd], timeout_ns: Option<u64>) -> libc::c_int {
+    let ms = match timeout_ns {
+        None => -1,
+        Some(0) => 0,
+        Some(ns) => ns.div_ceil(1_000_000).clamp(1, i32::MAX as u64) as libc::c_int,
+    };
+    unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, ms) }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const MS: u64 = 1_000_000;
-
     #[test]
-    fn idle_timer_sleeps_without_spinning() {
-        let timeout = calculate_poll_timeout_ms(0, Some(500 * MS), None, Duration::from_millis(16));
-        assert_eq!(timeout, 500);
-    }
-
-    #[test]
-    fn redraw_respects_frame_period_and_clears_when_idle() {
-        let mut sched = FrameScheduler::new(16 * MS);
-        sched.request_redraw(0);
-        let tok = sched.begin_frame(0).expect("first frame immediate");
-        sched
-            .finish_frame(tok, 4 * MS, false, false)
-            .expect("finish ok");
-
-        sched.request_redraw(6 * MS);
-        assert!(!sched.should_render(6 * MS));
-        assert!(sched.should_render(16 * MS));
-
-        let tok2 = sched.begin_frame(16 * MS).expect("second frame ready");
-        sched
-            .finish_frame(tok2, 18 * MS, false, false)
-            .expect("finish ok");
-        sched.clear_deadline_if_idle();
-        assert_eq!(sched.next_frame_deadline_ns(), None);
+    fn phase_locked_pacer_has_zero_cumulative_drift_over_100000_jittered_frames() {
+        let (mut pacer, mut now, mut seed) = (FramePacer::with_fps(60), 0u64, 0x1234_5678_u32);
+        assert_eq!(pacer.poll_timeout_ns(0, None), None);
+        pacer.mark_pending(true);
+        for f in 0..100_000u64 {
+            assert!(pacer.should_render(now), "frame {f}");
+            pacer.on_rendered(now, true);
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            now = ((f + 1) * 1_000_000_000).div_ceil(60) + (seed % 3_000_000) as u64;
+        }
+        let exact = 100_000 * 1_000_000_000 / 60;
+        assert_eq!(pacer.next_ns, Some(exact));
+        pacer.on_rendered(exact + 45_000_000, true);
+        assert_eq!(pacer.next_ns, Some(exact + 45_000_000 + 1_000_000_000 / 60));
+        pacer.on_rendered(exact + 45_000_000 + 1_000_000_000 / 60, false);
+        assert_eq!(pacer.next_ns, None);
+        assert_eq!(pacer.poll_timeout_ns(exact + 99, None), None);
     }
 }
