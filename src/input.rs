@@ -1,12 +1,13 @@
-//! Pure-`libc` non-blocking Linux `evdev` touch & mouse driver (ARMv7 `musl 1.2` safe).
+//! Pure-`libc` non-blocking Linux `evdev` touch (`MtB`/`MtA`/`Single`), mouse & keypad/keyboard driver.
 
 use std::ffi::CStr;
 use std::os::fd::RawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use i_slint_core::SharedString;
 use i_slint_core::api::{LogicalPosition, PhysicalPosition};
-use i_slint_core::platform::{PointerEventButton, WindowEvent};
+use i_slint_core::platform::{Key, PointerEventButton, WindowEvent};
 
 const EV_SYN: u16 = 0;
 const EV_KEY: u16 = 1;
@@ -20,6 +21,9 @@ const MT_SLOT: u16 = 0x2f;
 const MT_X: u16 = 0x35;
 const MT_Y: u16 = 0x36;
 const MT_ID: u16 = 0x39;
+const BTN_LEFT: u16 = 0x110;
+const BTN_TOOL_PEN: u16 = 0x140;
+const BTN_TOUCH: u16 = 0x14a;
 const MAX_SLOTS: usize = 10;
 
 static HELD: AtomicBool = AtomicBool::new(false);
@@ -66,7 +70,10 @@ pub struct InputConfig {
     pub touch_calibration: Option<TouchCalibration>,
     pub invert_x: bool,
     pub invert_y: bool,
+    pub swap_xy: bool,
+    pub rotation_deg: u16,
     pub two_finger_scroll: bool,
+    pub device_paths: Vec<String>,
 }
 
 impl Default for InputConfig {
@@ -78,7 +85,10 @@ impl Default for InputConfig {
             touch_calibration: None,
             invert_x: false,
             invert_y: false,
+            swap_xy: false,
+            rotation_deg: 0,
             two_finger_scroll: true,
+            device_paths: Vec::new(),
         }
     }
 }
@@ -99,9 +109,17 @@ enum Gesture {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TouchProto {
+    MtB,
+    MtA,
+    Single,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Kind {
-    Touch { b_proto: bool, b: [i32; 4] },
+    Touch { proto: TouchProto, b: [i32; 4] },
     Mouse,
+    Keyboard,
 }
 
 struct State {
@@ -116,6 +134,20 @@ struct State {
 }
 
 impl State {
+    fn to_logical(&self, p: PhysicalPosition) -> LogicalPosition {
+        let (pw, ph) = (
+            self.w.saturating_sub(1) as i32,
+            self.h.saturating_sub(1) as i32,
+        );
+        let (x, y) = match self.cfg.rotation_deg {
+            90 => (p.y, (pw - p.x).max(0)),
+            180 => ((pw - p.x).max(0), (ph - p.y).max(0)),
+            270 => ((ph - p.y).max(0), p.x),
+            _ => (p.x, p.y),
+        };
+        PhysicalPosition::new(x, y).to_logical(self.scale)
+    }
+
     fn flush(&mut self) {
         if let Some(position) = self.pending.take() {
             self.out.push(WindowEvent::PointerMoved { position });
@@ -127,13 +159,12 @@ impl State {
         if button == PointerEventButton::Left {
             self.left = down;
         }
-        let position = self.pos.to_logical(self.scale);
-        let ev = if down {
+        let position = self.to_logical(self.pos);
+        self.out.push(if down {
             WindowEvent::PointerPressed { position, button }
         } else {
             WindowEvent::PointerReleased { position, button }
-        };
-        self.out.push(ev);
+        });
         if exit {
             self.out.push(WindowEvent::PointerExited);
         }
@@ -146,10 +177,13 @@ struct Device {
     kind: Kind,
     slots: [Slot; MAX_SLOTS],
     slot: usize,
+    mt_a_count: usize,
+    mt_a_seen: bool,
     gesture: Gesture,
     last_c: Option<PhysicalPosition>,
     last_r: Option<PhysicalPosition>,
     held: bool,
+    shift: bool,
     rel: (i32, i32),
     rel_dirty: bool,
     wheel: (i32, i32),
@@ -171,24 +205,16 @@ impl Device {
             kind,
             slots: [Slot::default(); MAX_SLOTS],
             slot: 0,
+            mt_a_count: 0,
+            mt_a_seen: false,
             gesture: Gesture::None,
             last_c: None,
             last_r: None,
             held: false,
+            shift: false,
             rel: (0, 0),
             rel_dirty: false,
             wheel: (0, 0),
-        }
-    }
-
-    fn axis(&mut self, idx: usize, y: bool, v: i32, b_proto: bool) {
-        if y {
-            self.slots[idx].y = v;
-        } else {
-            self.slots[idx].x = v;
-        }
-        if !b_proto {
-            self.slots[idx].on = true;
         }
     }
 
@@ -201,28 +227,80 @@ impl Device {
 
     fn step(&mut self, ev: RawInputEvent, s: &mut State) {
         match self.kind {
-            Kind::Touch { b_proto, b } => self.touch(ev, b_proto, b, s),
+            Kind::Touch { proto, b } => self.touch(ev, proto, b, s),
             Kind::Mouse => self.mouse(ev, s),
+            Kind::Keyboard => self.keyboard(ev, s),
         }
     }
 
-    fn touch(&mut self, ev: RawInputEvent, bp: bool, b: [i32; 4], s: &mut State) {
+    fn touch(&mut self, ev: RawInputEvent, proto: TouchProto, b: [i32; 4], s: &mut State) {
+        let idx = match proto {
+            TouchProto::MtB => self.slot,
+            TouchProto::MtA => self.mt_a_count.min(MAX_SLOTS - 1),
+            TouchProto::Single => 0,
+        };
         match (ev.ev_type, ev.code) {
-            (EV_ABS, MT_SLOT) if (ev.value as usize) < MAX_SLOTS => self.slot = ev.value as usize,
-            (EV_ABS, MT_ID) => self.slots[self.slot].on = ev.value >= 0,
-            (EV_ABS, MT_X) => self.axis(self.slot, false, ev.value, bp),
-            (EV_ABS, MT_Y) => self.axis(self.slot, true, ev.value, bp),
-            (EV_ABS, ABS_X) => self.axis(0, false, ev.value, bp),
-            (EV_ABS, ABS_Y) => self.axis(0, true, ev.value, bp),
-            (EV_KEY, 0x14a) if !bp => self.slots[0].on = ev.value != 0,
-            (EV_SYN, SYN_MT) if !bp => self.slot = (self.slot + 1).min(MAX_SLOTS - 1),
-            (EV_SYN, SYN_REPORT) => {
-                if !bp {
-                    let from = usize::from(self.slot == 0 && self.slots[0].on).max(self.slot);
-                    self.slots[from..].iter_mut().for_each(|sl| sl.on = false);
-                    self.slot = 0;
+            (EV_ABS, MT_SLOT) if proto == TouchProto::MtB && (ev.value as usize) < MAX_SLOTS => {
+                self.slot = ev.value as usize;
+            }
+            (EV_ABS, MT_ID) if proto == TouchProto::MtB => {
+                self.slots[idx].on = ev.value >= 0;
+            }
+            (EV_ABS, MT_X) if proto != TouchProto::Single => {
+                self.slots[idx].x = ev.value;
+                if proto == TouchProto::MtA {
+                    self.mt_a_seen = true;
                 }
-                self.flush_touch(b, s);
+            }
+            (EV_ABS, MT_Y) if proto != TouchProto::Single => {
+                self.slots[idx].y = ev.value;
+                if proto == TouchProto::MtA {
+                    self.mt_a_seen = true;
+                }
+            }
+            (EV_ABS, ABS_X) => {
+                self.slots[0].x = ev.value;
+                if proto == TouchProto::MtA {
+                    self.mt_a_seen = true;
+                }
+            }
+            (EV_ABS, ABS_Y) => {
+                self.slots[0].y = ev.value;
+                if proto == TouchProto::MtA {
+                    self.mt_a_seen = true;
+                }
+            }
+            (EV_KEY, BTN_TOUCH | BTN_LEFT) => {
+                if ev.value == 0 {
+                    self.slots.iter_mut().for_each(|sl| sl.on = false);
+                    self.mt_a_count = 0;
+                    self.mt_a_seen = false;
+                } else if proto == TouchProto::Single {
+                    self.slots[0].on = true;
+                }
+            }
+            (EV_SYN, SYN_MT) if proto == TouchProto::MtA => {
+                if self.mt_a_seen && self.mt_a_count < MAX_SLOTS {
+                    self.slots[self.mt_a_count].on = true;
+                    self.mt_a_count += 1;
+                }
+                self.mt_a_seen = false;
+            }
+            (EV_SYN, SYN_REPORT) => {
+                if proto == TouchProto::MtA {
+                    if self.mt_a_seen && self.mt_a_count < MAX_SLOTS {
+                        self.slots[self.mt_a_count].on = true;
+                        self.mt_a_count += 1;
+                    }
+                    self.slots[self.mt_a_count..]
+                        .iter_mut()
+                        .for_each(|sl| sl.on = false);
+                    self.flush_touch(b, s);
+                    self.mt_a_count = 0;
+                    self.mt_a_seen = false;
+                } else {
+                    self.flush_touch(b, s);
+                }
             }
             _ => {}
         }
@@ -240,13 +318,13 @@ impl Device {
             }
             (EV_REL, 6) => self.wheel.0 = self.wheel.0.saturating_add(ev.value),
             (EV_REL, 8) => self.wheel.1 = self.wheel.1.saturating_add(ev.value),
-            (EV_KEY, c @ 0x110..=0x112) => {
+            (EV_KEY, c @ BTN_LEFT..=0x112) => {
                 let btns = [
                     PointerEventButton::Left,
                     PointerEventButton::Right,
                     PointerEventButton::Middle,
                 ];
-                let btn = btns[(c - 0x110) as usize];
+                let btn = btns[(c - BTN_LEFT) as usize];
                 let down = ev.value != 0;
                 if btn == PointerEventButton::Left {
                     self.held = down;
@@ -259,22 +337,43 @@ impl Device {
                     s.pos.x = s.pos.x.saturating_add(self.rel.0).clamp(0, mx);
                     s.pos.y = s.pos.y.saturating_add(self.rel.1).clamp(0, my);
                     (self.rel, self.rel_dirty) = ((0, 0), false);
-                    s.pending = Some(s.pos.to_logical(s.scale));
+                    s.pending = Some(s.to_logical(s.pos));
                 }
                 if self.wheel != (0, 0) {
                     s.flush();
-                    let position = s.pos.to_logical(s.scale);
-                    let (dx, dy) = (self.wheel.0 as f32 * 20.0, self.wheel.1 as f32 * 20.0);
+                    let position = s.to_logical(s.pos);
                     s.out.push(WindowEvent::PointerScrolled {
                         position,
-                        delta_x: dx,
-                        delta_y: dy,
+                        delta_x: self.wheel.0 as f32 * 20.0,
+                        delta_y: self.wheel.1 as f32 * 20.0,
                     });
                     self.wheel = (0, 0);
                 }
             }
             _ => {}
         }
+    }
+
+    fn keyboard(&mut self, ev: RawInputEvent, s: &mut State) {
+        if ev.ev_type != EV_KEY {
+            return;
+        }
+        if matches!(ev.code, 42 | 54) {
+            if ev.value != 2 {
+                self.shift = ev.value != 0;
+            }
+            return;
+        }
+        let Some(text) = map_key(ev.code, self.shift) else {
+            return;
+        };
+        let event = match ev.value {
+            0 => WindowEvent::KeyReleased { text },
+            1 => WindowEvent::KeyPressed { text },
+            2 => WindowEvent::KeyPressRepeated { text },
+            _ => return,
+        };
+        s.out.push(event);
     }
 
     fn flush_touch(&mut self, b: [i32; 4], s: &mut State) {
@@ -287,14 +386,24 @@ impl Device {
             (self.gesture, self.last_c, self.last_r) = (Gesture::None, None, None);
             return;
         }
+        let (rx, ry) = ((sx / n) as i32, (sy / n) as i32);
         let cal = s.cfg.touch_calibration.unwrap_or(TouchCalibration {
             min_x: b[0],
             max_x: b[1],
             min_y: b[2],
             max_y: b[3],
         });
-        let cx = map_axis((sx / n) as i32, cal.min_x, cal.max_x, s.w, s.cfg.invert_x);
-        let cy = map_axis((sy / n) as i32, cal.min_y, cal.max_y, s.h, s.cfg.invert_y);
+        let (cx, cy) = if s.cfg.swap_xy {
+            (
+                map_axis(ry, cal.min_y, cal.max_y, s.w, s.cfg.invert_x),
+                map_axis(rx, cal.min_x, cal.max_x, s.h, s.cfg.invert_y),
+            )
+        } else {
+            (
+                map_axis(rx, cal.min_x, cal.max_x, s.w, s.cfg.invert_x),
+                map_axis(ry, cal.min_y, cal.max_y, s.h, s.cfg.invert_y),
+            )
+        };
         let c = PhysicalPosition::new(cx, cy);
         if n >= 2 && s.cfg.two_finger_scroll {
             self.release(false, s);
@@ -304,7 +413,7 @@ impl Device {
                 let (dx, dy) = ((c.x - prev.x) as f32, (c.y - prev.y) as f32);
                 if dx.abs() > 0.5 || dy.abs() > 0.5 {
                     s.flush();
-                    let position = c.to_logical(s.scale);
+                    let position = s.to_logical(c);
                     s.out.push(WindowEvent::PointerScrolled {
                         position,
                         delta_x: dx * 2.0,
@@ -329,7 +438,7 @@ impl Device {
                 .is_none_or(|p| (cx - p.x).abs() > 2 || (cy - p.y).abs() > 2)
         {
             (s.pos, self.last_r) = (c, Some(c));
-            s.pending = Some(c.to_logical(s.scale));
+            s.pending = Some(s.to_logical(c));
         }
         if down {
             self.held = true;
@@ -340,7 +449,7 @@ impl Device {
 
 pub struct InputManager {
     devs: Vec<Device>,
-    mask: u32,
+    mask: u64,
     state: State,
     rescan_at: Instant,
     inotify_fd: RawFd,
@@ -395,6 +504,22 @@ impl InputManager {
         }
         cfg.invert_x |= env_bool("SLINT_INPUT_INVERT_X");
         cfg.invert_y |= env_bool("SLINT_INPUT_INVERT_Y");
+        cfg.swap_xy |= env_bool("SLINT_INPUT_SWAP_XY");
+        if let Some(deg) = env_i32("SLINT_DISP2_ROTATION")
+            && matches!(deg, 0 | 90 | 180 | 270)
+        {
+            cfg.rotation_deg = deg as u16;
+        }
+        if cfg.device_paths.is_empty()
+            && let Ok(list) = std::env::var("SLINT_INPUT_DEVICES")
+        {
+            cfg.device_paths = list
+                .split(',')
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .map(str::to_string)
+                .collect();
+        }
         let pos = PhysicalPosition::new((w / 2) as i32, (h / 2) as i32);
         let inotify_fd = if cfg.autodiscovery {
             open_inotify()
@@ -419,6 +544,7 @@ impl InputManager {
             inotify_fd,
             raw: [RawInputEvent::default(); 64],
         };
+        mgr.open_explicit_paths();
         if mgr.state.cfg.autodiscovery {
             mgr.rescan();
         }
@@ -435,6 +561,18 @@ impl InputManager {
                 ..Default::default()
             },
         )
+    }
+
+    fn open_explicit_paths(&mut self) {
+        let paths = self.state.cfg.device_paths.clone();
+        for (i, p) in paths.iter().enumerate().take(64) {
+            if let Ok(cstr) = std::ffi::CString::new(p.as_str())
+                && let Some(d) =
+                    open_node(i as u8, &cstr, &self.state.cfg, self.state.w, self.state.h)
+            {
+                self.devs.push(d);
+            }
+        }
     }
 
     pub fn fill_poll_fds(&self, out: &mut Vec<libc::pollfd>, event_fd: RawFd) {
@@ -459,10 +597,10 @@ impl InputManager {
     }
 
     pub fn handle_poll_revents(&mut self, fds: &[libc::pollfd]) {
-        let mut dead = 0u32;
+        let mut dead = 0u64;
         for (d, p) in self.devs.iter().zip(fds.iter()) {
             if p.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
-                dead |= 1 << d.node;
+                dead |= 1u64 << d.node;
             }
         }
         if dead != 0 {
@@ -512,7 +650,7 @@ impl InputManager {
                 self.rescan();
             }
         }
-        let (sz, cap, mut dead) = (size_of::<RawInputEvent>(), size_of_val(&self.raw), 0u32);
+        let (sz, cap, mut dead) = (size_of::<RawInputEvent>(), size_of_val(&self.raw), 0u64);
         for d in &mut self.devs {
             loop {
                 let n = unsafe { libc::read(d.fd, self.raw.as_mut_ptr().cast(), cap) };
@@ -528,12 +666,12 @@ impl InputManager {
                         Some(libc::EINTR) => continue,
                         Some(libc::EAGAIN) => break,
                         _ => {
-                            dead |= 1 << d.node;
+                            dead |= 1u64 << d.node;
                             break;
                         }
                     }
                 } else {
-                    dead |= 1 << d.node;
+                    dead |= 1u64 << d.node;
                     break;
                 }
             }
@@ -546,8 +684,8 @@ impl InputManager {
         std::mem::swap(&mut self.state.out, out);
     }
 
-    fn drop_nodes(&mut self, mask: u32) {
-        self.devs.retain(|d| (mask & (1 << d.node)) == 0);
+    fn drop_nodes(&mut self, mask: u64) {
+        self.devs.retain(|d| (mask & (1u64 << d.node)) == 0);
         self.mask &= !mask;
         if self.state.left && !self.devs.iter().any(|d| d.held) {
             self.state.btn(PointerEventButton::Left, false, true);
@@ -555,15 +693,15 @@ impl InputManager {
     }
 
     fn rescan(&mut self) {
-        let (mut buf, mut dead) = ([0u8; 24], 0u32);
-        for idx in 0..32u8 {
-            let (path, bit) = (event_path(idx, &mut buf), 1u32 << idx);
+        let (mut buf, mut dead) = ([0u8; 24], 0u64);
+        for idx in 0..64u8 {
+            let (path, bit) = (event_path(idx, &mut buf), 1u64 << idx);
             if unsafe { libc::access(path.as_ptr(), libc::F_OK) } != 0 {
                 if (self.mask & bit) != 0 {
                     dead |= bit;
                 }
             } else if (self.mask & bit) == 0
-                && let Some(d) = open_node(idx, path, &self.state.cfg)
+                && let Some(d) = open_node(idx, path, &self.state.cfg, self.state.w, self.state.h)
             {
                 self.mask |= bit;
                 self.devs.push(d);
@@ -588,7 +726,7 @@ fn event_path(idx: u8, buf: &mut [u8; 24]) -> &CStr {
     CStr::from_bytes_until_nul(&buf[..=n + 1]).unwrap_or(c"")
 }
 
-fn open_node(node: u8, path: &CStr, cfg: &InputConfig) -> Option<Device> {
+fn open_node(node: u8, path: &CStr, cfg: &InputConfig, w: u32, h: u32) -> Option<Device> {
     let fd = unsafe {
         libc::open(
             path.as_ptr(),
@@ -601,7 +739,7 @@ fn open_node(node: u8, path: &CStr, cfg: &InputConfig) -> Option<Device> {
     let name = read_name(fd);
     let ok = !cfg.blacklist.iter().any(|b| name.contains(b))
         && (cfg.whitelist.is_empty() || cfg.whitelist.iter().any(|w| name.contains(w)));
-    match ok.then(|| probe_kind(fd)).flatten() {
+    match ok.then(|| probe_kind(fd, w, h)).flatten() {
         Some(kind) => {
             tracing::info!("Opened {path:?} ({name}): {kind:?}");
             Some(Device::new(node, fd, kind))
@@ -613,33 +751,143 @@ fn open_node(node: u8, path: &CStr, cfg: &InputConfig) -> Option<Device> {
     }
 }
 
-fn probe_touch(fd: RawFd, cx: u16, cy: u16, check_slot: bool) -> Option<Kind> {
-    let (x, y) = (read_abs(fd, cx)?, read_abs(fd, cy)?);
-    let b_proto = check_slot && read_abs(fd, MT_SLOT).is_some();
-    (x.max > x.min && y.max > y.min).then_some(Kind::Touch {
-        b_proto,
-        b: [x.min, x.max, y.min, y.max],
-    })
-}
-
-fn probe_kind(fd: RawFd) -> Option<Kind> {
+fn probe_kind(fd: RawFd, w: u32, h: u32) -> Option<Kind> {
     let (mut ev, mut rel, mut key) = ([0u8; 4], [0u8; 4], [0u8; 96]);
     if !ev_bits(fd, 0, &mut ev) {
         return None;
     }
-    if bit(&ev, EV_ABS)
-        && let Some(t) =
-            probe_touch(fd, MT_X, MT_Y, true).or_else(|| probe_touch(fd, ABS_X, ABS_Y, false))
-    {
-        return Some(t);
+    let has_key = bit(&ev, EV_KEY) && ev_bits(fd, EV_KEY, &mut key);
+    if bit(&ev, EV_ABS) {
+        if let (Some(x), Some(y)) = (read_abs(fd, MT_X), read_abs(fd, MT_Y)) {
+            let proto = if read_abs(fd, MT_SLOT).is_some() {
+                TouchProto::MtB
+            } else {
+                TouchProto::MtA
+            };
+            let b = if x.max > x.min && y.max > y.min {
+                [x.min, x.max, y.min, y.max]
+            } else {
+                [0, w.saturating_sub(1) as i32, 0, h.saturating_sub(1) as i32]
+            };
+            return Some(Kind::Touch { proto, b });
+        }
+        let touch_btn =
+            has_key && (bit(&key, BTN_TOUCH) || bit(&key, BTN_LEFT) || bit(&key, BTN_TOOL_PEN));
+        if touch_btn && let (Some(x), Some(y)) = (read_abs(fd, ABS_X), read_abs(fd, ABS_Y)) {
+            let b = if x.max > x.min && y.max > y.min {
+                [x.min, x.max, y.min, y.max]
+            } else {
+                [0, w.saturating_sub(1) as i32, 0, h.saturating_sub(1) as i32]
+            };
+            return Some(Kind::Touch {
+                proto: TouchProto::Single,
+                b,
+            });
+        }
     }
-    let mouse = bit(&ev, EV_REL)
-        && bit(&ev, EV_KEY)
+    if bit(&ev, EV_REL)
+        && has_key
         && ev_bits(fd, EV_REL, &mut rel)
-        && ev_bits(fd, EV_KEY, &mut key)
         && bit(&rel, 0)
-        && bit(&key, 0x110);
-    mouse.then_some(Kind::Mouse)
+        && bit(&key, BTN_LEFT)
+    {
+        return Some(Kind::Mouse);
+    }
+    if has_key && [1, 2, 28, 30, 103, 108].iter().any(|&c| bit(&key, c)) {
+        return Some(Kind::Keyboard);
+    }
+    None
+}
+
+fn map_key(code: u16, shift: bool) -> Option<SharedString> {
+    let special: Option<Key> = match code {
+        1 => Some(Key::Escape),
+        14 => Some(Key::Backspace),
+        15 => Some(Key::Tab),
+        28 | 96 => Some(Key::Return),
+        59 => Some(Key::F1),
+        60 => Some(Key::F2),
+        61 => Some(Key::F3),
+        62 => Some(Key::F4),
+        63 => Some(Key::F5),
+        64 => Some(Key::F6),
+        65 => Some(Key::F7),
+        66 => Some(Key::F8),
+        67 => Some(Key::F9),
+        68 => Some(Key::F10),
+        87 => Some(Key::F11),
+        88 => Some(Key::F12),
+        102 => Some(Key::Home),
+        103 => Some(Key::UpArrow),
+        104 => Some(Key::PageUp),
+        105 => Some(Key::LeftArrow),
+        106 => Some(Key::RightArrow),
+        107 => Some(Key::End),
+        108 => Some(Key::DownArrow),
+        109 => Some(Key::PageDown),
+        111 => Some(Key::Delete),
+        _ => None,
+    };
+    if let Some(k) = special {
+        return Some(k.into());
+    }
+    let ch = match code {
+        2..=11 => {
+            let d = b"1234567890"[(code - 2) as usize];
+            let s = b"!@#$%^&*()"[(code - 2) as usize];
+            (if shift { s } else { d }) as char
+        }
+        12 => {
+            if shift {
+                '_'
+            } else {
+                '-'
+            }
+        }
+        13 => {
+            if shift {
+                '+'
+            } else {
+                '='
+            }
+        }
+        16..=25 => {
+            let b = b"qwertyuiop"[(code - 16) as usize];
+            (if shift { b.to_ascii_uppercase() } else { b }) as char
+        }
+        30..=38 => {
+            let b = b"asdfghjkl"[(code - 30) as usize];
+            (if shift { b.to_ascii_uppercase() } else { b }) as char
+        }
+        44..=50 => {
+            let b = b"zxcvbnm"[(code - 44) as usize];
+            (if shift { b.to_ascii_uppercase() } else { b }) as char
+        }
+        51 => {
+            if shift {
+                '<'
+            } else {
+                ','
+            }
+        }
+        52 => {
+            if shift {
+                '>'
+            } else {
+                '.'
+            }
+        }
+        53 => {
+            if shift {
+                '?'
+            } else {
+                '/'
+            }
+        }
+        57 => ' ',
+        _ => return None,
+    };
+    Some(ch.into())
 }
 
 fn bit(bs: &[u8], b: u16) -> bool {
@@ -647,26 +895,19 @@ fn bit(bs: &[u8], b: u16) -> bool {
         .is_some_and(|v| v & (1 << (b % 8)) != 0)
 }
 fn ev_bits(fd: RawFd, t: u16, buf: &mut [u8]) -> bool {
-    let req = ((2u64 << 30) | ((buf.len() as u64) << 16) | ((b'E' as u64) << 8) | (0x20 + t as u64))
-        as libc::c_ulong;
+    let req = (2u32 << 30) | ((buf.len() as u32) << 16) | ((b'E' as u32) << 8) | (0x20 + t as u32);
     unsafe { libc::ioctl(fd, req as _, buf.as_mut_ptr()) >= 0 }
 }
 fn read_name(fd: RawFd) -> String {
     let mut b = [0u8; 128];
-    if unsafe { libc::ioctl(fd, 0x8080_4506_u64 as _, b.as_mut_ptr()) } <= 0 {
+    if unsafe { libc::ioctl(fd, 0x8080_4506_u32 as _, b.as_mut_ptr()) } <= 0 {
         return "unknown".into();
     }
     String::from_utf8_lossy(&b[..b.iter().position(|&v| v == 0).unwrap_or(128)]).into_owned()
 }
 fn read_abs(fd: RawFd, c: u16) -> Option<AbsInfo> {
     let mut info = AbsInfo::default();
-    (unsafe {
-        libc::ioctl(
-            fd,
-            (0x8018_4540_u64 + c as u64) as libc::c_ulong as _,
-            &mut info,
-        )
-    } >= 0)
+    (unsafe { libc::ioctl(fd, (0x8018_4540_u32 + u32::from(c)) as _, &mut info) } >= 0)
         .then_some(info)
 }
 fn map_axis(raw: i32, min: i32, max: i32, len: u32, inv: bool) -> i32 {
@@ -736,7 +977,7 @@ mod tests {
             4,
             -1,
             Kind::Touch {
-                b_proto: true,
+                proto: TouchProto::MtB,
                 b: [0, 1023, 0, 599],
             },
         );
@@ -758,12 +999,67 @@ mod tests {
     }
 
     #[test]
+    fn mt_a_gt9xx_press_drag_and_empty_sync_lift() {
+        let mut d = Device::new(
+            0,
+            -1,
+            Kind::Touch {
+                proto: TouchProto::MtA,
+                b: [0, 1023, 0, 599],
+            },
+        );
+        let mut s = state(1024, 600);
+        send(&mut d, &mut s, EV_ABS, MT_X, 120);
+        send(&mut d, &mut s, EV_ABS, MT_Y, 240);
+        send(&mut d, &mut s, EV_SYN, SYN_MT, 0);
+        send(&mut d, &mut s, EV_SYN, SYN_REPORT, 0);
+        assert!(s.left);
+        send(&mut d, &mut s, EV_SYN, SYN_MT, 0);
+        send(&mut d, &mut s, EV_SYN, SYN_REPORT, 0);
+        assert!(!s.left && matches!(s.out.last(), Some(WindowEvent::PointerExited)));
+    }
+
+    #[test]
+    fn swap_xy_rotation_and_keyboard_mapping() {
+        let mut s = state(1024, 600);
+        s.cfg.swap_xy = true;
+        s.cfg.rotation_deg = 90;
+        let mut d = Device::new(
+            0,
+            -1,
+            Kind::Touch {
+                proto: TouchProto::MtB,
+                b: [0, 599, 0, 1023],
+            },
+        );
+        pt(&mut d, &mut s, 0, Some(1), 100, 200);
+        assert_eq!(s.pos, PhysicalPosition::new(200, 100));
+        assert!(
+            matches!(s.out[0], WindowEvent::PointerMoved { position } if (position.x - 100.0).abs() < 0.01 && (position.y - 823.0).abs() < 0.01)
+        );
+
+        let mut kb = Device::new(1, -1, Kind::Keyboard);
+        s.out.clear();
+        send(&mut kb, &mut s, EV_KEY, 42, 1); // Shift down
+        send(&mut kb, &mut s, EV_KEY, 30, 1); // 'a' -> 'A'
+        send(&mut kb, &mut s, EV_KEY, 30, 2); // repeat 'A'
+        send(&mut kb, &mut s, EV_KEY, 103, 1); // UpArrow
+        send(&mut kb, &mut s, EV_KEY, 28, 0); // Return release
+        assert!(matches!(&s.out[0], WindowEvent::KeyPressed { text } if text == "A"));
+        assert!(matches!(&s.out[1], WindowEvent::KeyPressRepeated { text } if text == "A"));
+        let up: SharedString = Key::UpArrow.into();
+        let ret: SharedString = Key::Return.into();
+        assert!(matches!(&s.out[2], WindowEvent::KeyPressed { text } if text == &up));
+        assert!(matches!(&s.out[3], WindowEvent::KeyReleased { text } if text == &ret));
+    }
+
+    #[test]
     fn two_finger_scroll_and_mouse_events() {
         let mut d = Device::new(
             0,
             -1,
             Kind::Touch {
-                b_proto: true,
+                proto: TouchProto::MtB,
                 b: [0, 1000, 0, 1000],
             },
         );
@@ -788,7 +1084,7 @@ mod tests {
             0,
             -1,
             Kind::Touch {
-                b_proto: true,
+                proto: TouchProto::MtB,
                 b: [0, 1023, 0, 599],
             },
         );

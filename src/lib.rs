@@ -13,13 +13,19 @@ pub mod damage;
 pub mod disp2;
 pub mod error;
 pub mod input;
+pub mod linux_backends;
 pub mod pixel;
 pub mod platform;
 mod scheduler;
 pub mod window;
 
-pub use disp2::{Disp2Config, Disp2Display, Disp2Info, DisplaySurface, HeadlessDisplay};
+pub use disp2::{
+    Disp2Config, Disp2Display, Disp2Info, DisplayBackend, DisplaySurface, HeadlessDisplay,
+    open_display,
+};
+pub use i_slint_renderer_software::RenderingRotation;
 pub use input::{InputConfig, RawInputEvent, TouchCalibration, pointer_held};
+pub use linux_backends::{DrmDumbDisplay, FbFormat, LinuxFbFallbackDisplay};
 pub use pixel::{PixelArgb8888, SolionPixelBuffer, div255, swar_blend_premultiplied, swar_mix};
 pub use platform::{SolionPlatform, SolionPlatformBuilder};
 pub use window::{FrameTelemetry, PresentMode, SolionWindowAdapter, last_telemetry};

@@ -1,5 +1,5 @@
-//! Allwinner Sunxi Disp2 (`/dev/disp`) + ION (`/dev/ion`) DMA-BUF double-buffered display.
-//! Bypasses `/dev/fb0`, verifies 4-byte pixel alignment, and retries `EINTR`.
+//! Allwinner Sunxi Disp2 (`/dev/disp`) + ION (`/dev/ion`) / Linux 5.6+ `dma-heap` display backend.
+//! Zero `/dev/fb0` when `/dev/disp` is present; 8-byte aligned `disp_layer_config2`; `EINTR` safe.
 
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -10,15 +10,44 @@ use std::path::{Path, PathBuf};
 use memmap2::{MmapMut, MmapOptions};
 
 use crate::damage::{self, DamageRegion, SavedCursorPatch};
+use crate::linux_backends::{DrmDumbDisplay, LinuxFbFallbackDisplay};
 use crate::pixel::PixelArgb8888;
 
-const DISP_GET_W: libc::c_ulong = 0x07;
-const DISP_GET_H: libc::c_ulong = 0x08;
-const DISP_SET_CFG2: libc::c_ulong = 0x49;
+const DISP_GET_W: u32 = 0x07;
+const DISP_GET_H: u32 = 0x08;
+const DISP_SET_CFG2: u32 = 0x49;
 const DISP_BT601_F: u32 = 0x104;
-const ION_ALLOC: libc::c_ulong = 0xc018_4900;
-const ION_HEAP_QUERY: libc::c_ulong = 0xc018_4908;
-const DMA_SYNC: libc::c_ulong = 0x4008_6200;
+const ION_ALLOC: u32 = 0xc018_4900;
+const ION_HEAP_QUERY: u32 = 0xc018_4908;
+const DMA_HEAP_ALLOC: u32 = 0xc018_4800;
+const DMA_SYNC: u32 = 0x4008_6200;
+
+/// Display backend selection (`SLINT_DISP2_BACKEND=auto|disp2|drm|fbdev|headless`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum DisplayBackend {
+    /// Auto ladder: `Disp2` (T113) -> `DRM/KMS` (Linux 5.x) -> `fbdev` (unless `SLINT_BACKEND_NO_FB0=1`).
+    #[default]
+    Auto,
+    Disp2,
+    Drm,
+    LinuxFb,
+    Headless,
+}
+
+impl DisplayBackend {
+    pub fn from_env() -> Self {
+        let s = std::env::var("SLINT_DISP2_BACKEND")
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        match s.as_str() {
+            "disp2" | "sunxi" => Self::Disp2,
+            "drm" | "kms" => Self::Drm,
+            "fbdev" | "fb0" | "linuxfb" => Self::LinuxFb,
+            "headless" | "memory" => Self::Headless,
+            _ => Self::Auto,
+        }
+    }
+}
 
 #[repr(C)]
 #[derive(Default)]
@@ -50,9 +79,21 @@ struct IonHeapData {
 }
 
 #[repr(C)]
+#[derive(Default)]
+struct DmaHeapAlloc {
+    len: u64,
+    fd: u32,
+    fd_flags: u32,
+    heap_flags: u64,
+}
+
+#[repr(C)]
 struct DmaBufSync {
     flags: u64,
 }
+
+#[repr(C, align(8))]
+struct AlignedLayerCfg([u32; 62]);
 
 #[derive(Debug, Clone)]
 pub struct Disp2Config {
@@ -66,17 +107,28 @@ pub struct Disp2Config {
     pub size_override: Option<(u32, u32)>,
 }
 
+fn env_u32(name: &str) -> Option<u32> {
+    std::env::var(name).ok()?.parse().ok()
+}
+
+fn env_size(name: &str) -> Option<(u32, u32)> {
+    let s = std::env::var(name).ok()?;
+    let (w, h) = s.split_once('x').or_else(|| s.split_once('X'))?;
+    let (w, h) = (w.trim().parse().ok()?, h.trim().parse().ok()?);
+    (w > 0 && h > 0).then_some((w, h))
+}
+
 impl Default for Disp2Config {
     fn default() -> Self {
         Self {
             ion_path: "/dev/ion".into(),
             disp_path: "/dev/disp".into(),
-            screen_id: 0,
-            channel: 1,
-            layer_id: 1,
-            zorder: 20,
+            screen_id: env_u32("SLINT_DISP2_SCREEN").unwrap_or(0),
+            channel: env_u32("SLINT_DISP2_CHANNEL").unwrap_or(1),
+            layer_id: env_u32("SLINT_DISP2_LAYER").unwrap_or(1),
+            zorder: env_u32("SLINT_DISP2_ZORDER").unwrap_or(20).min(255) as u8,
             disable_legacy_fb0_layer: Some((1, 0)),
-            size_override: None,
+            size_override: env_size("SLINT_DISP2_SIZE"),
         }
     }
 }
@@ -120,7 +172,7 @@ pub trait DisplaySurface {
     }
 }
 
-unsafe fn ioctl_retry<T>(fd: RawFd, req: libc::c_ulong, arg: *mut T) -> libc::c_int {
+pub(crate) unsafe fn ioctl_retry<T>(fd: RawFd, req: u32, arg: *mut T) -> libc::c_int {
     loop {
         let rc = unsafe { libc::ioctl(fd, req as _, arg) };
         if rc >= 0 || io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
@@ -129,7 +181,7 @@ unsafe fn ioctl_retry<T>(fd: RawFd, req: libc::c_ulong, arg: *mut T) -> libc::c_
     }
 }
 
-fn open_rw(path: &Path) -> io::Result<File> {
+pub(crate) fn open_rw(path: &Path) -> io::Result<File> {
     OpenOptions::new()
         .read(true)
         .write(true)
@@ -141,6 +193,44 @@ fn err_in(msg: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, msg)
 }
 
+/// Opens a display surface according to `backend`, never touching `/dev/fb0` on T113 Disp2 boards.
+pub fn open_display(
+    backend: DisplayBackend,
+    cfg: &Disp2Config,
+) -> io::Result<Box<dyn DisplaySurface>> {
+    match backend {
+        DisplayBackend::Disp2 => Ok(Box::new(Disp2Display::open_with_config(cfg.clone())?)),
+        DisplayBackend::Drm => Ok(Box::new(DrmDumbDisplay::open_auto()?)),
+        DisplayBackend::LinuxFb => Ok(Box::new(LinuxFbFallbackDisplay::open_auto()?)),
+        DisplayBackend::Headless => {
+            let (w, h) = env_size("SLINT_HEADLESS")
+                .or(cfg.size_override)
+                .unwrap_or((1024, 600));
+            Ok(Box::new(HeadlessDisplay::new(w, h)?))
+        }
+        DisplayBackend::Auto => {
+            if cfg.disp_path.exists() {
+                return Ok(Box::new(Disp2Display::open_with_config(cfg.clone())?));
+            }
+            if let Ok(drm) = DrmDumbDisplay::open_auto() {
+                return Ok(Box::new(drm));
+            }
+            let no_fb0 = std::env::var("SLINT_BACKEND_NO_FB0")
+                .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+            if !no_fb0 && let Ok(fb) = LinuxFbFallbackDisplay::open_auto() {
+                return Ok(Box::new(fb));
+            }
+            if let Some((w, h)) = env_size("SLINT_HEADLESS") {
+                return Ok(Box::new(HeadlessDisplay::new(w, h)?));
+            }
+            Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "no display backend (/dev/disp, /dev/dri/card*, /dev/fb0)",
+            ))
+        }
+    }
+}
+
 struct IonBuffer {
     fd: OwnedFd,
     mmap: MmapMut,
@@ -148,7 +238,19 @@ struct IonBuffer {
 }
 
 impl IonBuffer {
-    fn alloc(ion_fd: RawFd, len: usize, heap_id: u32) -> io::Result<Self> {
+    fn map_dmabuf(fd: OwnedFd, len: usize, bytes: usize) -> io::Result<Self> {
+        let mmap = unsafe { MmapOptions::new().len(bytes).map_mut(&fd) }?;
+        let aligned = (mmap.as_ptr() as usize).is_multiple_of(align_of::<PixelArgb8888>());
+        if !aligned || mmap.len() < bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "DMA-BUF align/size",
+            ));
+        }
+        Ok(Self { fd, mmap, len })
+    }
+
+    fn alloc_ion(ion_fd: RawFd, len: usize, heap_id: u32) -> io::Result<Self> {
         let bytes = len
             .checked_mul(4)
             .ok_or_else(|| err_in("ION size overflow"))?;
@@ -161,21 +263,44 @@ impl IonBuffer {
         if unsafe { ioctl_retry(ion_fd, ION_ALLOC, &mut req) } < 0 {
             return Err(io::Error::last_os_error());
         }
-        let fd = unsafe { OwnedFd::from_raw_fd(req.fd as RawFd) };
-        let mmap = unsafe { MmapOptions::new().len(bytes).map_mut(&fd) }?;
-        let aligned = (mmap.as_ptr() as usize).is_multiple_of(align_of::<PixelArgb8888>());
-        if !aligned || mmap.len() < bytes {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "DMA-BUF align/size",
-            ));
+        Self::map_dmabuf(unsafe { OwnedFd::from_raw_fd(req.fd as RawFd) }, len, bytes)
+    }
+
+    fn alloc_dma_heap(len: usize) -> io::Result<(Self, u32, String)> {
+        let bytes = len
+            .checked_mul(4)
+            .ok_or_else(|| err_in("dma-heap overflow"))?;
+        let pref = std::env::var("SLINT_ION_HEAP")
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let names: &[&str] = match pref.as_str() {
+            "cma" | "dma" => &["linux,cma", "cma", "system", "reserved"],
+            _ => &["system", "linux,cma", "cma", "reserved", "system-uncached"],
+        };
+        let mut last = io::Error::new(io::ErrorKind::NotFound, "no /dev/dma_heap node");
+        for name in names {
+            let path = format!("/dev/dma_heap/{name}");
+            let Ok(file) = open_rw(Path::new(&path)) else {
+                continue;
+            };
+            let mut req = DmaHeapAlloc {
+                len: bytes as u64,
+                fd: 0,
+                fd_flags: (libc::O_RDWR | libc::O_CLOEXEC) as u32,
+                heap_flags: 0,
+            };
+            if unsafe { ioctl_retry(file.as_raw_fd(), DMA_HEAP_ALLOC, &mut req) } >= 0 {
+                let buf =
+                    Self::map_dmabuf(unsafe { OwnedFd::from_raw_fd(req.fd as RawFd) }, len, bytes)?;
+                return Ok((buf, 0, format!("dma_heap:{name}")));
+            }
+            last = io::Error::last_os_error();
         }
-        Ok(Self { fd, mmap, len })
+        Err(last)
     }
 
     fn px(&mut self) -> &mut [PixelArgb8888] {
-        let ptr = self.mmap.as_mut_ptr().cast::<PixelArgb8888>();
-        unsafe { std::slice::from_raw_parts_mut(ptr, self.len) }
+        unsafe { std::slice::from_raw_parts_mut(self.mmap.as_mut_ptr().cast(), self.len) }
     }
 
     fn sync(&self, start: bool) {
@@ -187,7 +312,7 @@ impl IonBuffer {
 }
 
 pub struct Disp2Display {
-    _ion: File,
+    _alloc_dev: Option<File>,
     disp: File,
     bufs: [IonBuffer; 2],
     back: usize,
@@ -201,20 +326,40 @@ impl Disp2Display {
     }
 
     pub fn open_with_config(c: Disp2Config) -> io::Result<Self> {
-        let (_ion, disp) = (open_rw(&c.ion_path)?, open_rw(&c.disp_path)?);
+        let disp = open_rw(&c.disp_path)?;
         let (w, h) = match c.size_override {
             Some((w, h)) if w > 0 && h > 0 => (w, h),
             Some(_) => return Err(err_in("size_override must be > 0")),
             None => query_size(disp.as_raw_fd(), c.screen_id)?,
         };
-        let (heap_id, heap_name) = pick_heap(_ion.as_raw_fd());
         let n = (w as usize)
             .checked_mul(h as usize)
             .ok_or_else(|| err_in("size overflow"))?;
-        let mut bufs = [
-            IonBuffer::alloc(_ion.as_raw_fd(), n, heap_id)?,
-            IonBuffer::alloc(_ion.as_raw_fd(), n, heap_id)?,
-        ];
+        let (_alloc_dev, mut bufs, heap_id, heap_name) = if let Ok(ion) = open_rw(&c.ion_path) {
+            let candidates = ion_heap_candidates(ion.as_raw_fd());
+            let mut allocated = None;
+            for (hid, hname) in candidates {
+                if let (Ok(b0), Ok(b1)) = (
+                    IonBuffer::alloc_ion(ion.as_raw_fd(), n, hid),
+                    IonBuffer::alloc_ion(ion.as_raw_fd(), n, hid),
+                ) {
+                    allocated = Some(([b0, b1], hid, hname));
+                    break;
+                }
+            }
+            match allocated {
+                Some((pair, hid, hname)) => (Some(ion), pair, hid, hname),
+                None => {
+                    let (b0, hid, hname) = IonBuffer::alloc_dma_heap(n)?;
+                    let (b1, _, _) = IonBuffer::alloc_dma_heap(n)?;
+                    (None, [b0, b1], hid, hname)
+                }
+            }
+        } else {
+            let (b0, hid, hname) = IonBuffer::alloc_dma_heap(n)?;
+            let (b1, _, _) = IonBuffer::alloc_dma_heap(n)?;
+            (None, [b0, b1], hid, hname)
+        };
         for b in &mut bufs {
             b.sync(true);
             b.px().fill(PixelArgb8888(0xff00_0000));
@@ -235,7 +380,7 @@ impl Disp2Display {
             dmabuf_fds: [bufs[0].fd.as_raw_fd(), bufs[1].fd.as_raw_fd()],
         };
         Ok(Self {
-            _ion,
+            _alloc_dev,
             disp,
             bufs,
             back: 0,
@@ -307,12 +452,12 @@ impl DisplaySurface for Disp2Display {
         region: &DamageRegion,
         front_patch: Option<&SavedCursorPatch>,
     ) -> io::Result<usize> {
-        let w = self.info.width;
+        let w = self.info.width as usize;
         let [a, b] = &mut self.bufs;
         let (front, back) = if self.back == 0 { (b, a) } else { (a, b) };
-        let bytes = region.copy_to_surface(front.px(), w, back.px(), w as usize);
+        let bytes = region.copy_between_surfaces(front.px(), w, back.px(), w);
         if let Some(p) = front_patch {
-            damage::restore_patch(back.px(), w as usize, p);
+            damage::restore_patch(back.px(), w, p);
         }
         Ok(bytes)
     }
@@ -395,19 +540,16 @@ impl DisplaySurface for HeadlessDisplay {
     fn front_pixels(&self) -> Option<Vec<u32>> {
         Some(self.bufs[self.back ^ 1].iter().map(|p| p.0).collect())
     }
-
     fn begin_back_write(&mut self) -> io::Result<&mut [PixelArgb8888]> {
         self.syncs.0 += 1;
         Ok(&mut self.bufs[self.back])
     }
-
     fn end_back_write_and_flip(&mut self) -> io::Result<()> {
         self.syncs.1 += 1;
         self.back ^= 1;
         self.flips += 1;
         Ok(())
     }
-
     fn mirror_back_to_other(&mut self) -> io::Result<()> {
         let [a, b] = &mut self.bufs;
         if self.back == 0 {
@@ -417,18 +559,17 @@ impl DisplaySurface for HeadlessDisplay {
         }
         Ok(())
     }
-
     fn sync_from_front(
         &mut self,
         region: &DamageRegion,
         front_patch: Option<&SavedCursorPatch>,
     ) -> io::Result<usize> {
-        let w = self.w;
+        let w = self.w as usize;
         let [a, b] = &mut self.bufs;
         let (front, back) = if self.back == 0 { (&*b, a) } else { (&*a, b) };
-        let bytes = region.copy_to_surface(front, w, back, w as usize);
+        let bytes = region.copy_between_surfaces(front, w, back, w);
         if let Some(p) = front_patch {
-            damage::restore_patch(back, w as usize, p);
+            damage::restore_patch(back, w, p);
         }
         Ok(bytes)
     }
@@ -444,22 +585,48 @@ fn query_size(fd: RawFd, scn: u32) -> io::Result<(u32, u32)> {
     Ok((w as u32, h as u32))
 }
 
-fn pick_heap(fd: RawFd) -> (u32, String) {
+fn ion_heap_candidates(fd: RawFd) -> Vec<(u32, String)> {
+    let pref = std::env::var("SLINT_ION_HEAP")
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let order: &[u32] = match pref.as_str() {
+        "cma" | "dma" => &[4, 0, 2, 1],
+        "carveout" => &[2, 4, 0, 1],
+        _ => &[0, 4, 2, 1],
+    };
     let mut q = IonHeapQuery::default();
-    if unsafe { ioctl_retry(fd, ION_HEAP_QUERY, &mut q) } < 0 || q.cnt == 0 {
-        return (0, "ion_system_heap(default)".into());
+    if unsafe { ioctl_retry(fd, ION_HEAP_QUERY, &mut q) } >= 0 && q.cnt > 0 {
+        let mut hs = vec![IonHeapData::default(); q.cnt as usize];
+        q.heaps = hs.as_mut_ptr() as usize as u64;
+        if unsafe { ioctl_retry(fd, ION_HEAP_QUERY, &mut q) } >= 0 {
+            let mut out = Vec::with_capacity(hs.len());
+            for &want in order {
+                for h in hs.iter().filter(|h| h.heap_type == want) {
+                    let end = h.name.iter().position(|&b| b == 0).unwrap_or(h.name.len());
+                    out.push((
+                        h.heap_id,
+                        String::from_utf8_lossy(&h.name[..end]).into_owned(),
+                    ));
+                }
+            }
+            for h in &hs {
+                if !out.iter().any(|(id, _)| *id == h.heap_id) {
+                    let end = h.name.iter().position(|&b| b == 0).unwrap_or(h.name.len());
+                    out.push((
+                        h.heap_id,
+                        String::from_utf8_lossy(&h.name[..end]).into_owned(),
+                    ));
+                }
+            }
+            if !out.is_empty() {
+                return out;
+            }
+        }
     }
-    let mut hs = vec![IonHeapData::default(); q.cnt as usize];
-    q.heaps = hs.as_mut_ptr() as usize as u64;
-    if unsafe { ioctl_retry(fd, ION_HEAP_QUERY, &mut q) } < 0 {
-        return (0, "ion_system_heap(default)".into());
-    }
-    let c = hs.iter().find(|h| h.heap_type == 0).unwrap_or(&hs[0]);
-    let end = c.name.iter().position(|&b| b == 0).unwrap_or(c.name.len());
-    (
-        c.heap_id,
-        String::from_utf8_lossy(&c.name[..end]).into_owned(),
-    )
+    order
+        .iter()
+        .map(|&id| (id, format!("ion_heap_{id}")))
+        .collect()
 }
 
 fn set_cfg(
@@ -469,16 +636,16 @@ fn set_cfg(
     lyr: u32,
     en: Option<(u8, u32, u32, RawFd)>,
 ) -> io::Result<()> {
-    let mut c = [0u32; 62];
+    let mut c = AlignedLayerCfg([0u32; 62]);
     if let Some((z, w, h, dma)) = en {
-        c[1] = u32::from_le_bytes([z, 1, 255, 0]);
-        (c[4], c[5], c[8], c[9], c[10]) = (w, h, dma as u32, w, h);
-        (c[19], c[27], c[29], c[58]) = (DISP_BT601_F, w, h, 1);
+        c.0[1] = u32::from_le_bytes([z, 1, 255, 0]);
+        (c.0[4], c.0[5], c.0[8], c.0[9], c.0[10]) = (w, h, dma as u32, w, h);
+        (c.0[19], c.0[27], c.0[29], c.0[58]) = (DISP_BT601_F, w, h, 1);
     }
-    (c[59], c[60]) = (ch, lyr);
+    (c.0[59], c.0[60]) = (ch, lyr);
     let mut args = [
         scn as libc::c_ulong,
-        c.as_mut_ptr() as usize as libc::c_ulong,
+        c.0.as_mut_ptr() as usize as libc::c_ulong,
         1,
         0,
     ];

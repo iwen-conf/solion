@@ -178,6 +178,41 @@ impl DamageRegion {
         self.add(combined);
     }
 
+    /// Copies disjoint dirty rectangles between surfaces with independent row strides.
+    pub fn copy_between_surfaces(
+        &self,
+        src: &[PixelArgb8888],
+        src_stride: usize,
+        dst: &mut [PixelArgb8888],
+        dst_stride: usize,
+    ) -> usize {
+        let mut px = 0usize;
+        for &r in &self.rects[..self.count] {
+            let (x, y, w, h) = (
+                r.x as usize,
+                r.y as usize,
+                r.width as usize,
+                r.height as usize,
+            );
+            if x == 0 && w == src_stride && dst_stride == src_stride {
+                let (s, e) = (y * src_stride, (y + h) * src_stride);
+                if e <= src.len() && e <= dst.len() {
+                    dst[s..e].copy_from_slice(&src[s..e]);
+                    px += h * src_stride;
+                }
+                continue;
+            }
+            for row in y..y + h {
+                let (s0, d0) = (row * src_stride + x, row * dst_stride + x);
+                if s0 + w <= src.len() && d0 + w <= dst.len() {
+                    dst[d0..d0 + w].copy_from_slice(&src[s0..s0 + w]);
+                    px += w;
+                }
+            }
+        }
+        px * 4
+    }
+
     /// Copies all disjoint dirty rectangles from `src` to `dst`, returning copied byte count.
     pub fn copy_to_surface(
         &self,
@@ -186,31 +221,7 @@ impl DamageRegion {
         dst: &mut [PixelArgb8888],
         dst_stride: usize,
     ) -> usize {
-        let (sw, mut px) = (src_w as usize, 0usize);
-        for &r in &self.rects[..self.count] {
-            let (x, y, w, h) = (
-                r.x as usize,
-                r.y as usize,
-                r.width as usize,
-                r.height as usize,
-            );
-            if x == 0 && w == sw && dst_stride == sw {
-                let (s, e) = (y * sw, (y + h) * sw);
-                if e <= src.len() && e <= dst.len() {
-                    dst[s..e].copy_from_slice(&src[s..e]);
-                    px += h * sw;
-                }
-                continue;
-            }
-            for row in y..y + h {
-                let (s0, d0) = (row * sw + x, row * dst_stride + x);
-                if s0 + w <= src.len() && d0 + w <= dst.len() {
-                    dst[d0..d0 + w].copy_from_slice(&src[s0..s0 + w]);
-                    px += w;
-                }
-            }
-        }
-        px * 4
+        self.copy_between_surfaces(src, src_w as usize, dst, dst_stride)
     }
 
     /// Copies only changed leading/trailing sub-spans of dirty rows, returning copied bytes.
@@ -372,6 +383,25 @@ mod tests {
             4 * 4
         );
         assert_eq!(diff_dst, src);
+
+        // Verify copy_between_surfaces preserves independent row-pitch padding without skew.
+        let mut p_src = vec![PixelArgb8888(0xff77_8899); stride * h as usize];
+        for row in 0..h as usize {
+            for col in 0..w as usize {
+                p_src[row * stride + col] =
+                    PixelArgb8888(0xff00_0000 | ((row as u32) << 8) | col as u32);
+            }
+        }
+        let mut p_dst = vec![PixelArgb8888(0xffaa_55aa); stride * h as usize];
+        let mut sub = DamageRegion::EMPTY;
+        sub.add(Rect::new(2, 1, 6, 4));
+        assert_eq!(
+            sub.copy_between_surfaces(&p_src, stride, &mut p_dst, stride),
+            6 * 4 * 4
+        );
+        assert_eq!(p_dst[stride + 2].0, 0xff00_0102);
+        assert_eq!(p_dst[4 * stride + 7].0, 0xff00_0407);
+        assert_eq!(p_dst[stride + w as usize].0, 0xffaa_55aa);
     }
 
     #[test]

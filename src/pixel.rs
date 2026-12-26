@@ -425,8 +425,12 @@ impl TargetPixelBuffer for SolionPixelBuffer<'_> {
         let src = t.source();
         let bpp = match src.pixel_format {
             TexturePixelFormat::AlphaMap => 1,
-            TexturePixelFormat::Rgb if t.colorize.is_none() && t.alpha == 255 => 3,
-            TexturePixelFormat::RgbaPremultiplied if t.colorize.is_none() && t.alpha == 255 => 4,
+            TexturePixelFormat::Rgb if t.colorize.is_none() => 3,
+            TexturePixelFormat::Rgba | TexturePixelFormat::RgbaPremultiplied
+                if t.colorize.is_none() =>
+            {
+                4
+            }
             _ => return false,
         };
         if t.rotation != RenderingRotation::NoRotation
@@ -492,19 +496,54 @@ fn blit_tex_row(
         }
         TexturePixelFormat::Rgb => {
             for (d, s) in dst.iter_mut().zip(src.as_chunks::<3>().0) {
-                *d = PixelArgb8888::from_rgb_u8(s[0], s[1], s[2]);
+                if alpha == 255 {
+                    *d = PixelArgb8888::from_rgb_u8(s[0], s[1], s[2]);
+                } else {
+                    d.0 = swar_mix(
+                        d.0,
+                        ((s[0] as u32) << 16) | s[2] as u32,
+                        s[1] as u32,
+                        alpha as u32,
+                    );
+                }
+            }
+        }
+        TexturePixelFormat::Rgba => {
+            for (d, s) in dst.iter_mut().zip(src.as_chunks::<4>().0) {
+                let sa = if alpha == 255 {
+                    s[3] as u32
+                } else {
+                    div255(s[3] as u32 * alpha as u32)
+                };
+                if sa == 255 {
+                    *d = PixelArgb8888::from_rgb_u8(s[0], s[1], s[2]);
+                } else if sa > 0 {
+                    d.0 = swar_mix(d.0, ((s[0] as u32) << 16) | s[2] as u32, s[1] as u32, sa);
+                }
             }
         }
         TexturePixelFormat::RgbaPremultiplied => {
             for (d, s) in dst.iter_mut().zip(src.as_chunks::<4>().0) {
-                if s[3] > 0 {
-                    d.blend(PremultipliedRgbaColor {
+                if s[3] == 0 {
+                    continue;
+                }
+                let pm = if alpha == 255 {
+                    PremultipliedRgbaColor {
                         red: s[0],
                         green: s[1],
                         blue: s[2],
                         alpha: s[3],
-                    });
-                }
+                    }
+                } else {
+                    let a = alpha as u32;
+                    PremultipliedRgbaColor {
+                        red: div255(s[0] as u32 * a) as u8,
+                        green: div255(s[1] as u32 * a) as u8,
+                        blue: div255(s[2] as u32 * a) as u8,
+                        alpha: div255(s[3] as u32 * a) as u8,
+                    }
+                };
+                d.blend(pm);
             }
         }
         _ => {}

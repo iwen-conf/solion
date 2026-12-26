@@ -79,14 +79,23 @@ pub(crate) fn wait_fds(fds: &mut [libc::pollfd], timeout_ns: Option<u64>) -> lib
     let ptr = ts
         .as_ref()
         .map_or(std::ptr::null(), |t| t as *const libc::timespec);
-    unsafe {
+    let rc = unsafe {
         libc::ppoll(
             fds.as_mut_ptr(),
             fds.len() as libc::nfds_t,
             ptr,
             std::ptr::null(),
         )
+    };
+    if rc < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOSYS) {
+        let ms = match timeout_ns {
+            None => -1,
+            Some(0) => 0,
+            Some(ns) => ns.div_ceil(1_000_000).clamp(1, i32::MAX as u64) as libc::c_int,
+        };
+        return unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, ms) };
     }
+    rc
 }
 
 #[cfg(not(target_os = "linux"))]

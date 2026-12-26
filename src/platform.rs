@@ -10,10 +10,11 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Instant;
 
 use i_slint_core::api::{EventLoopError, LogicalSize, PlatformError};
-use i_slint_core::platform::{EventLoopProxy, Platform, WindowAdapter, WindowEvent};
+use i_slint_core::platform::{Clipboard, EventLoopProxy, Platform, WindowAdapter, WindowEvent};
 use i_slint_core::renderer::RendererSealed;
+use i_slint_renderer_software::RenderingRotation;
 
-use crate::disp2::{Disp2Config, Disp2Display, DisplaySurface, HeadlessDisplay};
+use crate::disp2::{Disp2Config, DisplayBackend, DisplaySurface, HeadlessDisplay, open_display};
 use crate::error::Error;
 use crate::input::{InputConfig, InputManager};
 use crate::scheduler::{FramePacer, wait_fds};
@@ -77,6 +78,8 @@ macro_rules! setter {
 
 pub struct SolionPlatformBuilder {
     present_mode: PresentMode,
+    backend: DisplayBackend,
+    rotation: RenderingRotation,
     disp2_config: Disp2Config,
     input_config: InputConfig,
     show_cursor: bool,
@@ -85,6 +88,27 @@ pub struct SolionPlatformBuilder {
     fonts: Vec<FontSrc>,
     tel_cb: RefCell<Option<TelCb>>,
     log_every: Option<u64>,
+}
+
+fn env_rotation() -> RenderingRotation {
+    match std::env::var("SLINT_DISP2_ROTATION")
+        .unwrap_or_default()
+        .trim()
+    {
+        "90" => RenderingRotation::Rotate90,
+        "180" => RenderingRotation::Rotate180,
+        "270" => RenderingRotation::Rotate270,
+        _ => RenderingRotation::NoRotation,
+    }
+}
+
+fn rot_deg(r: RenderingRotation) -> u16 {
+    match r {
+        RenderingRotation::Rotate90 => 90,
+        RenderingRotation::Rotate180 => 180,
+        RenderingRotation::Rotate270 => 270,
+        _ => 0,
+    }
 }
 
 impl Default for SolionPlatformBuilder {
@@ -104,6 +128,8 @@ impl SolionPlatformBuilder {
             .filter(|&n| n > 0);
         Self {
             present_mode: PresentMode::from_env(),
+            backend: DisplayBackend::from_env(),
+            rotation: env_rotation(),
             disp2_config: Disp2Config::default(),
             input_config: InputConfig::default(),
             show_cursor: cursor,
@@ -115,10 +141,13 @@ impl SolionPlatformBuilder {
         }
     }
     setter!(with_present_mode, present_mode: PresentMode);
+    setter!(with_display_backend, backend: DisplayBackend);
+    setter!(with_rotation, rotation: RenderingRotation);
     setter!(with_disp2_config, disp2_config: Disp2Config);
     setter!(with_disable_legacy_fb0, disp2_config.disable_legacy_fb0_layer: Option<(u32, u32)>);
     setter!(with_input_config, input_config: InputConfig);
     setter!(with_input_autodiscovery, input_config.autodiscovery: bool);
+    setter!(with_touch_swap_xy, input_config.swap_xy: bool);
     setter!(with_input_whitelist, input_config.whitelist: Vec<String>);
     setter!(with_input_blacklist, input_config.blacklist: Vec<String>);
     setter!(with_show_cursor, show_cursor: bool);
@@ -160,6 +189,7 @@ pub struct SolionPlatform {
     headless: Option<(u32, u32)>,
     adapter: RefCell<Option<Rc<SolionWindowAdapter>>>,
     input: RefCell<Option<InputManager>>,
+    clipboard: RefCell<[Option<String>; 2]>,
     event_fd: RawFd,
     quit: Arc<AtomicBool>,
     rx: Receiver<Box<dyn FnOnce() + Send>>,
@@ -191,6 +221,7 @@ impl SolionPlatform {
             headless,
             adapter: RefCell::new(None),
             input: RefCell::new(None),
+            clipboard: RefCell::new([None, None]),
             event_fd,
             quit,
             rx,
@@ -257,12 +288,18 @@ impl Platform for SolionPlatform {
             Some((w, h)) => Box::new(
                 HeadlessDisplay::new(w, h).map_err(|e| PlatformError::Other(e.to_string()))?,
             ),
-            None => Box::new(
-                Disp2Display::open_with_config(self.b.disp2_config.clone())
-                    .map_err(|e| PlatformError::Other(format!("Disp2: {e}")))?,
-            ),
+            None => open_display(self.b.backend, &self.b.disp2_config)
+                .map_err(|e| PlatformError::Other(format!("display open failed: {e}")))?,
         };
-        let (w, h) = (surface.width(), surface.height());
+        let (pw, ph) = (surface.width(), surface.height());
+        let (w, h) = if matches!(
+            self.b.rotation,
+            RenderingRotation::Rotate90 | RenderingRotation::Rotate270
+        ) {
+            (ph, pw)
+        } else {
+            (pw, ph)
+        };
         let env_sz = || {
             Some((
                 std::env::var("SLINT_DESIGN_WIDTH").ok()?.parse().ok()?,
@@ -285,14 +322,17 @@ impl Platform for SolionPlatform {
         } else {
             1.0
         };
+        let mut inp_cfg = self.b.input_config.clone();
+        inp_cfg.rotation_deg = rot_deg(self.b.rotation);
         let mgr = if self.headless.is_some() {
-            InputManager::empty(w, h, scale)
+            InputManager::empty(pw, ph, scale)
         } else {
-            InputManager::new(w, h, scale, self.b.input_config.clone())
+            InputManager::new(pw, ph, scale, inp_cfg)
         };
         *self.input.borrow_mut() = Some(mgr);
         let a =
             SolionWindowAdapter::new(surface, self.b.present_mode).map_err(PlatformError::from)?;
+        a.renderer.set_rendering_rotation(self.b.rotation);
         for f in &self.b.fonts {
             let r = match f {
                 FontSrc::Mem(d) => a.renderer.register_font_from_memory(d),
@@ -302,11 +342,19 @@ impl Platform for SolionPlatform {
                 tracing::warn!("Font register failed: {e}");
             }
         }
-        if let Ok(p) = std::env::var("SLINT_FONT_PATH")
-            && !p.is_empty()
-            && let Err(e) = a.renderer.register_font_from_path(Path::new(&p))
-        {
-            tracing::warn!("SLINT_FONT_PATH ({p}): {e}");
+        let env_font = std::env::var("SLINT_FONT_PATH")
+            .ok()
+            .filter(|p| !p.is_empty());
+        if let Some(p) = env_font.as_deref() {
+            if let Err(e) = a.renderer.register_font_from_path(Path::new(p)) {
+                tracing::warn!("SLINT_FONT_PATH ({p}): {e}");
+            }
+        } else if self.b.fonts.is_empty() && self.headless.is_none() {
+            for p in discover_system_fonts() {
+                if let Err(e) = a.renderer.register_font_from_path(&p) {
+                    tracing::warn!("System font ({}): {e}", p.display());
+                }
+            }
         }
         a.window.dispatch_event(WindowEvent::Resized {
             size: LogicalSize::new(dw, dh),
@@ -370,10 +418,58 @@ impl Platform for SolionPlatform {
                 }
             }
         }
+        self.quit.store(false, Ordering::Relaxed);
         Ok(())
     }
 
     fn new_event_loop_proxy(&self) -> Option<Box<dyn EventLoopProxy>> {
         Some(Box::new(self.proxy.clone()))
     }
+
+    fn set_clipboard_text(&self, text: &str, clipboard: Clipboard) {
+        let idx = usize::from(clipboard == Clipboard::SelectionClipboard);
+        self.clipboard.borrow_mut()[idx] = Some(text.to_string());
+    }
+
+    fn clipboard_text(&self, clipboard: Clipboard) -> Option<String> {
+        let idx = usize::from(clipboard == Clipboard::SelectionClipboard);
+        self.clipboard.borrow()[idx].clone()
+    }
+}
+
+fn discover_system_fonts() -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut stack: Vec<(PathBuf, u8)> = [
+        "/usr/share/fonts",
+        "/usr/local/share/fonts",
+        "/oem",
+        "/userdata",
+    ]
+    .into_iter()
+    .map(|p| (PathBuf::from(p), 0))
+    .collect();
+    while let Some((dir, depth)) = stack.pop() {
+        if depth > 3 || found.len() >= 2 {
+            break;
+        }
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push((path, depth + 1));
+            } else if path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "ttf" | "ttc" | "otf"))
+            {
+                found.push(path);
+                if found.len() >= 2 {
+                    break;
+                }
+            }
+        }
+    }
+    found
 }
