@@ -16,7 +16,7 @@ use crate::input::{InputConfig, InputEvent, InputManager, pointer_held};
 use crate::pipeline::{CoalescingWaker, DataHub};
 use crate::pixel::Rotation;
 use crate::scheduler::{FramePacer, VsyncHysteresis, wait_fds};
-use crate::window::{FrameComposer, FrameTelemetry, PresentMode};
+use crate::window::{FrameComposer, FrameTelemetry, PresentMode, TelemetrySnapshot};
 
 fn elapsed_ns(c: &Instant) -> u64 {
     c.elapsed().as_nanos().min(u64::MAX as u128) as u64
@@ -188,6 +188,21 @@ impl SolionRunner {
         self.input.poll_events_into(out);
     }
 
+    /// Synchronizes VSync hysteresis and `evdev` anti-bounce counters into the composer telemetry.
+    pub fn sync_runtime_telemetry(&mut self) {
+        self.composer.attach_runtime_stats(
+            self.vsync_hyst.is_active(),
+            self.vsync_hyst.transitions(),
+            self.input.stats(),
+        );
+    }
+
+    /// Returns a fresh [`TelemetrySnapshot`] enriched with live VSync and input counters.
+    pub fn telemetry_snapshot(&mut self) -> TelemetrySnapshot {
+        self.sync_runtime_telemetry();
+        self.composer.telemetry_snapshot()
+    }
+
     /// Blocks via `ppoll` until input, coalesced async pipe data, hardware VSync, or `timeout_ns`
     /// fires, then drains pending input events into `out` and bound pipes via `data_hub`.
     pub fn wait_and_poll(&mut self, timeout_ns: Option<u64>, out: &mut Vec<InputEvent>) -> bool {
@@ -239,6 +254,7 @@ impl SolionRunner {
             }
         }
         let _ = self.data_hub.drain_all();
+        self.sync_runtime_telemetry();
         self.composer.maybe_flush_stats();
         self.input.poll_events_into(out);
         !self.quit.load(Ordering::Relaxed)
@@ -481,6 +497,15 @@ mod slint_platform {
         }
         pub fn adapter(&self) -> Option<Rc<SolionWindowAdapter>> {
             self.adapter.borrow().clone()
+        }
+        /// Returns the current Slint adapter telemetry snapshot enriched with live input counters.
+        pub fn telemetry_snapshot(&self) -> Option<TelemetrySnapshot> {
+            let a = self.adapter.borrow().clone()?;
+            let mut snap = a.telemetry_snapshot();
+            if let Some(inp) = self.input.borrow().as_ref() {
+                snap.input = inp.stats();
+            }
+            Some(snap)
         }
         pub fn coalescing_waker(&self) -> CoalescingWaker {
             self.coalescer.clone()
@@ -795,7 +820,15 @@ mod slint_platform {
                         }
                     }
                 }
-                a.composer.borrow_mut().maybe_flush_stats();
+                {
+                    let mut comp = a.composer.borrow_mut();
+                    comp.attach_runtime_stats(
+                        vsync_hyst.is_active(),
+                        vsync_hyst.transitions(),
+                        inp.stats(),
+                    );
+                    comp.maybe_flush_stats();
+                }
             }
             a.composer
                 .borrow_mut()

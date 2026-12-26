@@ -601,3 +601,68 @@ func TestMygoLoopCoalescesHighRateTouchBurstTo60Hz(t *testing.T) {
 		t.Fatalf("expected high-rate burst coalesced to <= 3 frames, got %d", leg.frames)
 	}
 }
+
+// TestTelemetrySnapshotAndDoctorJSON 验证实时内存遥测 JSON 解析与环境自检 Doctor 报告
+func TestTelemetrySnapshotAndDoctorJSON(t *testing.T) {
+	doc, err := RunDoctor()
+	if err != nil {
+		t.Fatalf("RunDoctor: %v", err)
+	}
+	if !doc.Passed || doc.ABIVersion != 2 || len(doc.SelfCheckItems) == 0 {
+		t.Fatalf("unexpected doctor report: %+v", doc)
+	}
+
+	reqNative := os.Getenv("SOLION_REQUIRE_NATIVE") == "1"
+	eng, err := Open(Config{
+		Backend:       BackendHeadless,
+		Width:         64,
+		Height:        32,
+		RequireNative: reqNative,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = eng.Close() }()
+
+	img := image.NewRGBA(image.Rect(0, 0, 64, 32))
+	img.SetRGBA(2, 3, color.RGBA{R: 0x33, G: 0x66, B: 0x99, A: 0xff})
+	if _, err := eng.PresentImage(img); err != nil {
+		t.Fatalf("PresentImage 1: %v", err)
+	}
+	if _, err := eng.PresentImage(img); err != nil {
+		t.Fatalf("PresentImage 2: %v", err)
+	}
+	snap, err := eng.TelemetrySnapshot()
+	if err != nil {
+		t.Fatalf("TelemetrySnapshot: %v", err)
+	}
+	if snap.Backend == "" || snap.Version == "" || snap.Health != "healthy" {
+		t.Fatalf("unexpected telemetry metadata: %+v", snap)
+	}
+	if snap.TotalFrames != 2 || snap.PresentedFrames != 1 || snap.SkippedFrames != 1 || snap.Flips != 1 {
+		t.Fatalf("unexpected frame counters: %+v", snap)
+	}
+	if err := WriteLog(3, "go-test", "flight log roundtrip"); err != nil {
+		t.Fatalf("WriteLog: %v", err)
+	}
+	logs, err := RecentLogs(16)
+	if err != nil {
+		t.Fatalf("RecentLogs: %v", err)
+	}
+	if logs.Count == 0 || logs.Capacity != 256 {
+		t.Fatalf("unexpected flight log snapshot: %+v", logs)
+	}
+	found := false
+	for _, entry := range logs.Entries {
+		if entry.Subsystem == "go-test" && entry.Message == "flight log roundtrip" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("missing written log entry in %+v", logs.Entries)
+	}
+	if eng.UsingNative() && (snap.SIMDTier == "" || snap.WorkerThreads < 1) {
+		t.Fatalf("expected native SIMD/worker telemetry fields, got %+v", snap)
+	}
+}

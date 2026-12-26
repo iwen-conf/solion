@@ -180,6 +180,10 @@ type nativeSyms struct {
 	frontCopy            func(h, outARGB uintptr, capPx uintptr) int32
 	flipCount            func(h uintptr) uint64
 	writeStatsJSON       func(h, pathPtr, pathLen uintptr) int32
+	telemetryJSON        func(h, outBuf, cap uintptr) int32
+	doctorJSON           func(outBuf, cap uintptr) int32
+	logsJSON             func(outBuf, cap uintptr, maxEntries uint32) int32
+	logWrite             func(level uint8, tagPtr, tagLen, msgPtr, msgLen uintptr) int32
 	captureFrontPPM      func(h, pathPtr, pathLen uintptr) int32
 	pipeCreate           func(h uintptr) uintptr
 	pipeDestroy          func(p uintptr)
@@ -370,6 +374,18 @@ func loadNative() (*nativeSyms, error) {
 			return
 		}
 		purego.RegisterFunc(&s.writeStatsJSON, addr)
+		if addr, err = lookup("solion_telemetry_json"); err == nil {
+			purego.RegisterFunc(&s.telemetryJSON, addr)
+		}
+		if addr, err = lookup("solion_doctor_json"); err == nil {
+			purego.RegisterFunc(&s.doctorJSON, addr)
+		}
+		if addr, err = lookup("solion_logs_json"); err == nil {
+			purego.RegisterFunc(&s.logsJSON, addr)
+		}
+		if addr, err = lookup("solion_log_write"); err == nil {
+			purego.RegisterFunc(&s.logWrite, addr)
+		}
 		if addr, err = lookup("solion_capture_front_ppm"); err != nil {
 			loadErr = err
 			return
@@ -916,66 +932,6 @@ func (e *Engine) FlipCount() uint64 {
 		return e.soft.flips
 	}
 	return e.syms.flipCount(e.handle)
-}
-
-// WriteStatsJSON 原子写出遥测统计 JSON 文件
-// 请求体
-// path 目标文件路径
-// 响应体
-// 错误信息，成功为 nil
-func (e *Engine) WriteStatsJSON(path string) error {
-	if path == "" {
-		return errors.New("solion: empty stats path")
-	}
-	if e.soft != nil {
-		data := fmt.Sprintf(
-			"{\"backend\":%q,\"width\":%d,\"height\":%d,\"flips\":%d,\"dma_sync_errors\":0}\n",
-			e.backend, e.w, e.h, e.soft.flips,
-		)
-		tmp := path + ".tmp"
-		if err := os.WriteFile(tmp, []byte(data), 0644); err != nil {
-			return err
-		}
-		return os.Rename(tmp, path)
-	}
-	pb := []byte(path)
-	if e.syms.writeStatsJSON(e.handle, uintptr(unsafe.Pointer(&pb[0])), uintptr(len(pb))) != 0 {
-		return errors.New(lastNativeError(e.syms))
-	}
-	return nil
-}
-
-// CaptureFrontPPM 将当前前缓冲导出为二进制 PPM 文件
-// 请求体
-// path 目标 PPM 文件路径
-// 响应体
-// 错误信息，成功为 nil
-func (e *Engine) CaptureFrontPPM(path string) error {
-	if path == "" {
-		return errors.New("solion: empty capture path")
-	}
-	if e.soft != nil {
-		px, err := e.FrontPixels()
-		if err != nil {
-			return err
-		}
-		hdr := fmt.Sprintf("P6\n%d %d\n255\n", e.w, e.h)
-		buf := make([]byte, 0, len(hdr)+len(px)*3)
-		buf = append(buf, hdr...)
-		for _, argb := range px {
-			buf = append(buf, byte(argb>>16), byte(argb>>8), byte(argb))
-		}
-		tmp := path + ".tmp"
-		if err := os.WriteFile(tmp, buf, 0644); err != nil {
-			return err
-		}
-		return os.Rename(tmp, path)
-	}
-	pb := []byte(path)
-	if e.syms.captureFrontPPM(e.handle, uintptr(unsafe.Pointer(&pb[0])), uintptr(len(pb))) != 0 {
-		return errors.New(lastNativeError(e.syms))
-	}
-	return nil
 }
 
 // InjectTouchTest 注入模拟多点触摸事件用于无头测试

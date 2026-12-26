@@ -11,6 +11,51 @@
 
 ---
 
+## v0.7.0 诊断自检（Doctor）、遥测预算与升级 / PR 门禁
+
+### 1. 一键诊断与遥测检查工具（`solion_doctor`）
+零 Slint 依赖，可在板端或 CI 直接排查显示/DMA-BUF/G2D/输入节点、环境变量拼写、零 `/dev/fb0` 占用、飞行记录仪日志及内存自检：
+
+```bash
+# 运行环境探测 + 7 项内存自检 + 合成 30 帧 60Hz 预算校验
+cargo run --no-default-features --features capi --example solion_doctor -- --budget-check
+
+# 导出结构化 JSON（也支持 C-ABI solion_doctor_json / Go solion.RunDoctor）
+cargo run --no-default-features --features capi --example solion_doctor -- --json
+
+# 校验板端导出的 /tmp/solion-stats.json 是否超预算，并检查有界 JSONL 飞行日志
+cargo run --no-default-features --features capi --example solion_doctor -- --inspect-stats /tmp/solion-stats.json --inspect-logs /tmp/solion-events.jsonl
+
+# 打印当前进程内飞行记录仪（最近 256 条）
+cargo run --no-default-features --features capi --example solion_doctor -- --dump-logs
+```
+
+### 2. 全芯片压榨加速（v0.7.0，零空闲唤醒、零强依赖）
+- **32 位 Cortex-A7 (`armv7`) 与 ARM64 (`aarch64`) 实机级 NEON SIMD**：`armv7-unknown-linux-musleabihf` 通过运行时 `getauxval(AT_HWCAP) & 4096` 门控 + `.fpu neon` 内联汇编（零编译警告、寄存器 `vpush`/`vpop` 完整保护）驱动混色与 BGRA 差分；`aarch64` 使用 `vqaddq_u8` 简化混色并新增 `blit_alpha_row_neon`；`x86_64` 新增 AVX2 `blit_alpha_row_avx2`（`>= 32 px` 长行开启，小字形保持快跳过）。
+- **零空闲唤醒行带线程池（`src/parallel.rs`）**：面积 `>= 98,304 px`（约 `1024×600` 的 16%）时才唤醒 `Condvar` 休眠工作线程并行清屏/填充/差分拷贝；`SOLION_THREADS=1` 时零线程创建，空闲期 `0.0/s` 唤醒。
+- **Sunxi `/dev/g2d` 硬件 2D 卸载与安全降级（`src/g2d.rs`）**：对接 Linux 5.4 `G2D_CMD_BITBLT_H (0x55)` / `G2D_CMD_FILLRECT_H (0x56)` DMA-BUF 接口（`SOLION_G2D=auto|on|off`，默认阈值 `16,384 px`），连续 2 次 `ENOTTY`/`EINVAL`/`ENOSYS` 自动关闭并写入飞行日志，无感回退 CPU SIMD/SWAR。
+- **DE2 硬件缩放与预热**：支持 `SOLION_RENDER_SIZE=WxH` 以低分辨率渲染后由全志 DE2 硬件缩放器直出面板；`IonBuffer::map_dmabuf` 在 Linux 上执行 `POSIX_MADV_WILLNEED` 预热缺页。
+- **有界飞行记录仪日志（`src/flight_log.rs`）**：256 条固定上限内存环形缓冲，自动桥接 `tracing` 与可选 `SOLION_LOG` 标准错误输出；慢帧（`> 16.67 ms`）按 `1s` 限频记录；非无头后端随遥测周期原子落盘 `/tmp/solion-events.jsonl`（默认上限 `128 KiB`）；导出 C-ABI `solion_logs_json` / `solion_log_write` 与 Go `WriteLog` / `LogsJSON` / `RecentLogs`。
+
+### 2. 升级与提交 PR 前一键全量检查
+```bash
+# Linux 原生或 CI 环境
+./scripts/pr_check.sh
+
+# macOS 开发机一键同步至远程 Linux 编译测试机（.60）
+SOLION_REMOTE_HOST=luwen@192.168.0.60 ./scripts/pr_check.sh
+```
+内置自动化护栏：
+- **`.github/workflows/ci.yml`**：PR / Push 自动跑格式、三档 `clippy -D warnings`、全部测试、`solion_doctor --budget-check`、三架构 `musl` 交叉编译与 `Mygo` 原生 `purego` E2E 测试。
+- **`tests/upgrade_and_diagnostics_gate.rs`**：锁定 C-ABI v2 结构体大小与字段偏移（`32/16/24/56`），运行 10,000 次固定种子差分属性测试校验 SIMD/SWAR 与滚动搬移，并校验 `InputStats` 与遥测预算告警。
+- **`tests/slint_upgrade_contract.rs`**：升级 Slint 版本时自动守护静帧跳过、单控件局部脏区重绘（`< 1/6` 全屏）、触控回弹抑制与 `60 Hz` 遥测预算。
+- **`.github/pull_request_template.md`**：标准中文 PR 检查清单。
+
+### 3. 增强遥测字段（完全向后兼容 `solion-stats.json`）
+在原有字段基础上新增：`version`、`health`（`healthy` / `degraded` / `critical`）、`uptime_ms`、`skip_ratio_permille`、`slow_frames_over_16ms`、`avg_dirty_bytes`、`vsync_active`、`vsync_transitions`、`jitter_us`（`min/p50/p95/max`）、`input`（`devices`、`raw_events`、`emitted_events`、`touch_bounces`、`touch_jitter`、`key_bounces`、`predicted_moves`、`hotplug_rescans`），以及全芯片运行指标 `simd_tier`、`worker_threads`、`parallel_jobs`、`g2d_available`、`g2d_ops`、`g2d_fallbacks`、`log_seq`；支持 C-ABI `solion_telemetry_json` 与 Go `eng.TelemetrySnapshot()` 免落盘读取。
+
+---
+
 ## v0.6.0 核心升级（五层防抖 + 流畅性全面提速 + 并发安全修复）
 
 ### 1. 五层工业级防抖与滞回（零阻塞、零额外线程、空闲 `0.0/s` 唤醒）
@@ -142,21 +187,23 @@ return solion.RunPointTester[ui.Point](ctx, eng, tester, solion.LoopOptions{
 
 > 全志 T113 `.86` 实体板端上机实测尚未执行（`NOT_RUN`）；本仓保持与 `ntbms_t113` 严格隔离，未对后者做任何修改。
 
-| 指标项 | 旧基准 | `solion v0.5.0` | `solion v0.6.0` |
+| 指标项 | 旧基准 | `solion v0.6.0` | `solion v0.7.0`（全芯片并行） |
 | --- | --- | --- | --- |
 | 默认像素缓冲堆内存（`1024×600`） | `2,400.0 KB` | `0.0 KB` | **`0.0 KB`** |
 | 空闲期每秒定时唤醒 | `62.5 次/秒` | `0.0 次/秒` | **`0.0 次/秒`** |
 | 60 FPS 调度精度（10 万帧抖动） | `58.82 FPS` | `60.00 FPS`（`0 ns`） | **`60.00 FPS`（`0 ns` + 重帧吸附 VSync 栅格）** |
-| `100 Hz -> 58.6 Hz` 匀速滑动拍频误差（P95） | `4.239 px` | — | **`< 0.001 px`（合成匀速模型实测 `0.000 px`）** |
-| 256 字形贴图 `glyph_256_blit` | `230.1 us` | `64.5 us` | **`66.9 us`（`3.44x`）** |
-| 无关输入门控跳过 `unnecessary_render_skip` | `2,117.6 us` | `11.98 us` | **`11.90 us`（`178x`）** |
-| Slint `1024×600` 整帧 / 局部进度条 | `2,117.6 us` | `1,922.0 / 53.4 us` | **`1,830.8 / 53.5 us`** |
-| 24 行 BMS 页整帧 / 局部状态灯 | `1,196.9 us` | `728.9 / 42.1 us` | **`732.6 / 41.4 us`（`1.63x / 28.9x`）** |
-| 通用 `Canvas2d` 整屏重绘 | — | `524.9 us` | **`530.8 us`** |
-| Mygo `240×40` 局部 HUD（RGBA / BGRA） | — | `6.2 / 6.0 us` | **`5.7 / 5.3 us`** |
-| `Canvas2d` `976×434` 滚动搬移（vs 9 行矩形重绘） | `151.2 us` | — | **`131.0 us`（`1.15x`；重文字/渐变页收益更高）** |
-| `DataPipe` 无锁 publish + poll 延迟 | — | `55.0 ns` | **`78.0 ns`** |
-| Rust / Go（`SOLION_REQUIRE_NATIVE=1`）测试 | — | `23/23` / `4/4` | **`34/34`（28 unit + 6 int）/ `6/6`（`0.455s`）** |
+| `100 Hz -> 58.6 Hz` 匀速滑动拍频误差（P95） | `4.239 px` | `0.000 px` | **`0.000 px`（合成匀速模型）** |
+| 256 字形贴图 `glyph_256_blit` | `228.2 us` | `66.9 us` | **`80.9 us`（`2.82x`）** |
+| 无关输入门控跳过 `unnecessary_render_skip` | `2,128.7 us` | `11.90 us` | **`12.72 us`（`167x`）** |
+| Slint `1024×600` 整帧 / 局部进度条 | `2,128.7 us` | `1,830.8 / 53.5 us` | **`1,853.0 / 57.5 us`** |
+| 24 行 BMS 页整帧 / 局部状态灯 | `1,216.0 us` | `732.6 / 41.4 us` | **`758.3 / 46.5 us`（`1.60x / 26.1x`）** |
+| 通用 `Canvas2d` 整屏重绘 | — | `530.8 us` | **`458.2 us`（`1.16x` 提速）** |
+| Mygo 整屏无变更差分跳过 `mygo_rgba_skip_us` | — | `175.5 us` | **`63.5 us`（`2.76x` 提速）** |
+| Mygo `240×40` 局部 HUD（RGBA / BGRA） | — | `5.7 / 5.3 us` | **`5.8 / 5.4 us`** |
+| `Canvas2d` `976×434` 滚动搬移 | `150.9 us` | `131.0 us` | **`130.5 us`（`1.16x`）** |
+| `DataPipe` 无锁 publish + poll 延迟 | — | `78.0 ns` | **`78.0 ns`** |
+| `solion_doctor` 内存自检（7 项，release） | — | — | **`99 us`（PASS）** |
+| Rust / Go（`SOLION_REQUIRE_NATIVE=1`）测试 | — | `34/34` / `6/6` | **`43/43`（33 unit + 10 int）/ `7/7`（`0.457s`）** |
 
 ---
 
@@ -178,6 +225,11 @@ return solion.RunPointTester[ui.Point](ctx, eng, tester, solion.LoopOptions{
 | `SOLION_KEY_DEBOUNCE_MS` | `20` | GPIO/USB 按键与鼠标微动开关防抖窗口（毫秒，`0` 关闭） |
 | `SOLION_HOTPLUG_DEBOUNCE_MS` | `50` | `/dev/input` `inotify` 热插拔合并静默期（毫秒，`0` 关闭） |
 | `SOLION_TOUCH_SMOOTH` | `1` | `1-Euro` 亚像素触控平滑与 VSync 相位重采样（`0`/`false` 关闭） |
+| `SOLION_G2D` / `SOLION_G2D_MIN_PX` | `auto` / `16384` | Sunxi `/dev/g2d` 硬件 2D 卸载策略（`auto`/`on`/`off`）与最小像素阈值 |
+| `SOLION_THREADS` | 自动（`1..=4`） | 行带并行工作线程数（`1` 时零后台线程） |
+| `SOLION_RENDER_SIZE` | 同面板尺寸 | 如 `800x480`，由全志 DE2 硬件缩放直出物理面板 |
+| `SOLION_LOG` | `off` | 飞行记录仪 stderr 输出级别（`debug`/`info`/`warn`/`error`/`off`） |
+| `SOLION_LOG_PATH` | `/tmp/solion-events.jsonl` | 原子有界 JSONL 飞行日志路径（默认上限 `128 KiB`，`headless` 默认关闭） |
 | `MYGO_NATIVE_SOLION` / `SOLION_REQUIRE_NATIVE` | 自动 / `0` | 指定 `libsolion.{so,dylib}` 路径与强制原生加载 |
 
 ## 开源协议

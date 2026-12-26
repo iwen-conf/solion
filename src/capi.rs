@@ -87,6 +87,10 @@ int32_t solion_present_bgra(SolionHandle *h, const uint8_t *bgra, size_t bgra_le
 int32_t solion_front_pixels_copy(const SolionHandle *h, uint32_t *out_argb, size_t cap_px);
 uint64_t solion_flip_count(const SolionHandle *h);
 int32_t solion_write_stats_json(const SolionHandle *h, const uint8_t *path_utf8, size_t path_len);
+int32_t solion_telemetry_json(SolionHandle *h, uint8_t *out_buf, size_t cap);
+int32_t solion_doctor_json(uint8_t *out_buf, size_t cap);
+int32_t solion_logs_json(uint8_t *out_buf, size_t cap, uint32_t max_entries);
+int32_t solion_log_write(uint8_t level, const uint8_t *tag_utf8, size_t tag_len, const uint8_t *msg_utf8, size_t msg_len);
 int32_t solion_capture_front_ppm(const SolionHandle *h, const uint8_t *path_utf8, size_t path_len);
 SolionBytePipe *solion_pipe_create(const SolionHandle *h);
 void solion_pipe_destroy(SolionBytePipe *pipe);
@@ -768,6 +772,122 @@ pub unsafe extern "C" fn solion_write_stats_json(
                 -1
             }
         }
+    }));
+    res.unwrap_or(-1)
+}
+
+unsafe fn write_json_out(json: &str, out_buf: *mut u8, cap: usize) -> i32 {
+    let bytes = json.as_bytes();
+    if bytes.len() > i32::MAX as usize {
+        set_last_error("json payload too large");
+        return -1;
+    }
+    if out_buf.is_null() || cap == 0 {
+        return bytes.len() as i32;
+    }
+    if cap < bytes.len() {
+        set_last_error("output buffer too small");
+        return -1;
+    }
+    unsafe {
+        ptr::copy_nonoverlapping(bytes.as_ptr(), out_buf, bytes.len());
+        if cap > bytes.len() {
+            out_buf.add(bytes.len()).write(0);
+        }
+    }
+    bytes.len() as i32
+}
+
+/// Serializes the live enriched [`crate::TelemetrySnapshot`] JSON into `out_buf`.
+/// Pass `out_buf = NULL` or `cap = 0` to query the required byte length.
+///
+/// # Safety
+/// `h` must be valid; if `cap > 0`, `out_buf` must be writable for `cap` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn solion_telemetry_json(
+    h: *mut SolionHandle,
+    out_buf: *mut u8,
+    cap: usize,
+) -> i32 {
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        if h.is_null() {
+            set_last_error("null handle");
+            return -1;
+        }
+        let handle = unsafe { &mut *h };
+        let json = handle.runner.telemetry_snapshot().to_json();
+        unsafe { write_json_out(&json, out_buf, cap) }
+    }));
+    res.unwrap_or(-1)
+}
+
+/// Runs environment probes + in-memory self-checks and writes the JSON report into `out_buf`.
+/// Pass `out_buf = NULL` or `cap = 0` to query the required byte length.
+///
+/// # Safety
+/// If `cap > 0`, `out_buf` must be writable for `cap` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn solion_doctor_json(out_buf: *mut u8, cap: usize) -> i32 {
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        let json = crate::diagnostics::run_doctor().to_json();
+        unsafe { write_json_out(&json, out_buf, cap) }
+    }));
+    res.unwrap_or(-1)
+}
+
+/// Serializes recent flight-recorder log entries as JSON into `out_buf`.
+/// Pass `max_entries = 0` for all entries (up to 256). Pass `out_buf = NULL` or `cap = 0` to
+/// query the required byte length.
+///
+/// # Safety
+/// If `cap > 0`, `out_buf` must be writable for `cap` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn solion_logs_json(out_buf: *mut u8, cap: usize, max_entries: u32) -> i32 {
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        let json = crate::flight_log::logs_to_json(max_entries as usize);
+        unsafe { write_json_out(&json, out_buf, cap) }
+    }));
+    res.unwrap_or(-1)
+}
+
+/// Appends a structured log record into the global flight-recorder ring buffer (`level`: 1=debug,
+/// 2=info, 3=warn, 4=error). Returns `0` on success or `-1` on invalid UTF-8/pointer.
+///
+/// # Safety
+/// `tag_utf8` and `msg_utf8` must be valid readable UTF-8 slices of their declared lengths.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn solion_log_write(
+    level: u8,
+    tag_utf8: *const u8,
+    tag_len: usize,
+    msg_utf8: *const u8,
+    msg_len: usize,
+) -> i32 {
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        if (tag_len > 0 && tag_utf8.is_null()) || (msg_len > 0 && msg_utf8.is_null()) {
+            set_last_error("null log tag or message pointer");
+            return -1;
+        }
+        let tag_bytes = if tag_len == 0 {
+            &[][..]
+        } else {
+            unsafe { core::slice::from_raw_parts(tag_utf8, tag_len) }
+        };
+        let msg_bytes = if msg_len == 0 {
+            &[][..]
+        } else {
+            unsafe { core::slice::from_raw_parts(msg_utf8, msg_len) }
+        };
+        let (Ok(tag), Ok(msg)) = (
+            core::str::from_utf8(tag_bytes),
+            core::str::from_utf8(msg_bytes),
+        ) else {
+            set_last_error("invalid utf-8 in log entry");
+            return -1;
+        };
+        let lvl = crate::flight_log::LogLevel::from_u8(level);
+        let _ = crate::flight_log::record_log(lvl, tag, msg);
+        0
     }));
     res.unwrap_or(-1)
 }

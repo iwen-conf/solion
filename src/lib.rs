@@ -14,10 +14,14 @@ use thiserror::Error;
 pub mod capi;
 pub mod cursor;
 pub mod damage;
+pub mod diagnostics;
 pub mod disp2;
 pub mod error;
+pub mod flight_log;
+pub mod g2d;
 pub mod input;
 pub mod linux_backends;
+pub mod parallel;
 pub mod pipeline;
 pub mod pixel;
 pub mod platform;
@@ -25,15 +29,26 @@ pub mod scheduler;
 pub mod window;
 
 pub use damage::{DamageRegion, LogicalPoint, Point, Rect};
+pub use diagnostics::{
+    BudgetVerdict, CheckStatus, DiagnosticItem, DoctorReport, EnvProbeReport, ParsedTelemetry,
+    SelfCheckReport, TelemetryBudget, parse_telemetry_json, probe_environment, run_doctor,
+    run_self_check, validate_env_vars, verify_zero_fb0_fd,
+};
 pub use disp2::{
     Disp2Config, Disp2Display, Disp2Info, DisplayBackend, DisplaySurface, HeadlessDisplay,
     VsyncMode, open_display, parse_sunxi_vsync_uevent,
 };
+pub use flight_log::{
+    DEFAULT_LOG_MAX_BYTES, FLIGHT_LOG_CAPACITY, LogEntry, LogLevel, clear_logs,
+    flush_logs_jsonl_bounded, log_sequence, logs_to_json, recent_logs, record_log,
+};
+pub use g2d::{G2dEngine, G2dMode, G2dStats};
 pub use input::{
-    InputConfig, InputEvent, InputManager, KeyCode, PointerButton, PointerSource, RawInputEvent,
-    TouchCalibration, TouchMotionFilter, pointer_held,
+    InputConfig, InputEvent, InputManager, InputStats, KeyCode, PointerButton, PointerSource,
+    RawInputEvent, TouchCalibration, TouchMotionFilter, pointer_held,
 };
 pub use linux_backends::{DrmDumbDisplay, FbFormat, LinuxFbFallbackDisplay};
+pub use parallel::{MIN_PARALLEL_PIXELS, par_for_row_bands, parallel_job_count, worker_count};
 pub use pipeline::{
     AsyncFetcher, AsyncResult, AsyncWorkerRx, CoalescingWaker, DataHub, DataPipe, FetcherClient,
     PipeReader, PipeWriter, async_request_channel, data_pipe,
@@ -45,7 +60,8 @@ pub use pixel::{
 pub use platform::{SolionConfig, SolionRunner, SolionWaker};
 pub use scheduler::{FramePacer, VsyncHysteresis, wait_fds};
 pub use window::{
-    FrameComposer, FrameTelemetry, LatencyStats, PresentMode, TelemetrySnapshot, last_telemetry,
+    FrameComposer, FrameTelemetry, HealthGrade, LatencyStats, PresentMode, TelemetrySnapshot,
+    last_telemetry,
 };
 
 #[cfg(feature = "slint")]

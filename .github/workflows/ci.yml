@@ -1,0 +1,80 @@
+name: Solion CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  rust-and-doctor:
+    name: Rust Format / Clippy / Tests / Doctor
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Clippy (no-default-features core)
+        run: cargo clippy --no-default-features --lib -- -D warnings
+      - name: Clippy (solion-capi)
+        run: cargo clippy -p solion-capi --all-targets -- -D warnings
+      - name: Clippy (workspace all-features)
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      - name: Test pure core
+        run: cargo test --no-default-features --lib
+      - name: Test workspace + upgrade contracts
+        run: cargo test --workspace --all-targets --all-features
+      - name: Run solion_doctor budget gate
+        run: cargo run --no-default-features --features capi --example solion_doctor -- --budget-check
+
+  embedded-cross:
+    name: Embedded Multi-Arch Cross-Checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: armv7-unknown-linux-musleabihf, aarch64-unknown-linux-musl, x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+      - name: Check armv7-musl (core, default, capi)
+        run: |
+          cargo check --target armv7-unknown-linux-musleabihf --no-default-features
+          cargo check --target armv7-unknown-linux-musleabihf
+          cargo check -p solion-capi --target armv7-unknown-linux-musleabihf
+      - name: Check aarch64-musl (NEON default + capi)
+        run: |
+          cargo check --target aarch64-unknown-linux-musl
+          cargo check -p solion-capi --target aarch64-unknown-linux-musl
+      - name: Check x86_64-musl
+        run: cargo check --target x86_64-unknown-linux-musl
+
+  mygo-purego:
+    name: Mygo Go purego Native E2E & ARM Cross-Compile
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release libsolion.so
+        run: cargo build --release -p solion-capi
+      - name: Vet and test Go bindings against native libsolion.so
+        working-directory: bindings/mygo
+        env:
+          SOLION_REQUIRE_NATIVE: "1"
+          CGO_ENABLED: "0"
+        run: |
+          go vet ./...
+          go test -v ./...
+      - name: Cross-compile Go test binaries for armv7 and arm64
+        working-directory: bindings/mygo
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          GOOS=linux GOARCH=arm GOARM=7 go test -c -o /tmp/solion-mygo-armv7.test ./...
+          GOOS=linux GOARCH=arm64 go test -c -o /tmp/solion-mygo-arm64.test ./...

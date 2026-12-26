@@ -390,6 +390,94 @@ impl DamageRegion {
             );
             let row_bytes = w.saturating_mul(4);
             let x_bytes = x.saturating_mul(4);
+            let area = w.saturating_mul(h);
+            if area >= crate::parallel::MIN_PARALLEL_PIXELS && crate::parallel::worker_count() > 1 {
+                let src_ptr = src.as_ptr() as usize;
+                let src_len = src.len();
+                let dst_ptr = dst.as_mut_ptr() as usize;
+                let dst_len = dst.len();
+                let slots = [
+                    std::sync::Mutex::new((DamageRegion::EMPTY, 0usize)),
+                    std::sync::Mutex::new((DamageRegion::EMPTY, 0usize)),
+                    std::sync::Mutex::new((DamageRegion::EMPTY, 0usize)),
+                    std::sync::Mutex::new((DamageRegion::EMPTY, 0usize)),
+                    std::sync::Mutex::new((DamageRegion::EMPTY, 0usize)),
+                    std::sync::Mutex::new((DamageRegion::EMPTY, 0usize)),
+                    std::sync::Mutex::new((DamageRegion::EMPTY, 0usize)),
+                    std::sync::Mutex::new((DamageRegion::EMPTY, 0usize)),
+                ];
+                crate::parallel::par_for_row_bands(h, area, |band_idx, r0, r1| {
+                    let mut local_reg = DamageRegion::EMPTY;
+                    let mut local_px = 0usize;
+                    let mut band: Option<(u32, u32, u32, u32)> = None;
+                    for rel in r0..r1 {
+                        let row = y + rel;
+                        let Some(s0) = row
+                            .checked_mul(src_stride_bytes)
+                            .and_then(|v| v.checked_add(x_bytes))
+                        else {
+                            continue;
+                        };
+                        let Some(d0) = row
+                            .checked_mul(dst_stride_px)
+                            .and_then(|v| v.checked_add(x))
+                        else {
+                            continue;
+                        };
+                        if s0.saturating_add(row_bytes) > src_len || d0.saturating_add(w) > dst_len
+                        {
+                            continue;
+                        }
+                        let srow = unsafe {
+                            core::slice::from_raw_parts((src_ptr as *const u8).add(s0), row_bytes)
+                        };
+                        let drow = unsafe {
+                            core::slice::from_raw_parts_mut(
+                                (dst_ptr as *mut PixelArgb8888).add(d0),
+                                w,
+                            )
+                        };
+                        let span = if is_rgba {
+                            diff_write_rgba_row(srow, drow)
+                        } else {
+                            diff_write_bgra_row(srow, drow)
+                        };
+                        if let Some((first, last)) = span {
+                            local_px += last - first;
+                            let (bx0, bx1, ry) =
+                                ((x + first) as u32, (x + last) as u32, row as u32);
+                            match band {
+                                Some((ex0, ey0, ex1, ey1)) if ry <= ey1.saturating_add(2) => {
+                                    band = Some((ex0.min(bx0), ey0, ex1.max(bx1), ry + 1));
+                                }
+                                Some((ex0, ey0, ex1, ey1)) => {
+                                    local_reg.add(Rect::new(ex0, ey0, ex1 - ex0, ey1 - ey0));
+                                    band = Some((bx0, ry, bx1, ry + 1));
+                                }
+                                None => band = Some((bx0, ry, bx1, ry + 1)),
+                            }
+                        }
+                    }
+                    if let Some((ex0, ey0, ex1, ey1)) = band {
+                        local_reg.add(Rect::new(ex0, ey0, ex1 - ex0, ey1 - ey0));
+                    }
+                    if let Ok(mut g) = slots[band_idx.min(7)].lock() {
+                        for &sr in local_reg.as_slice() {
+                            g.0.add(sr);
+                        }
+                        g.1 += local_px;
+                    }
+                });
+                for slot in &slots {
+                    if let Ok(g) = slot.lock() {
+                        for &sr in g.0.as_slice() {
+                            actual.add(sr);
+                        }
+                        px += g.1;
+                    }
+                }
+                continue;
+            }
             let mut band: Option<(u32, u32, u32, u32)> = None; // (x0, y0, x1, y1_excl)
             for row in y..y + h {
                 let s0 = match row
@@ -668,6 +756,77 @@ unsafe fn diff_write_bgra_row_neon(
     (first < last).then_some((first, last))
 }
 
+#[cfg(all(target_arch = "arm", target_os = "linux"))]
+unsafe fn diff_write_bgra_row_neon_armv7(
+    src: &[u8],
+    dst: &mut [PixelArgb8888],
+) -> Option<(usize, usize)> {
+    let (sc, st) = src.as_chunks::<16>();
+    let (dc, dt) = dst.as_chunks_mut::<4>();
+    let (mut first, mut last) = (usize::MAX, 0usize);
+    let mut tmp = [0u32; 4];
+    let n_chunks = sc.len().min(dc.len());
+    let mut ci = 0usize;
+    while ci < n_chunks {
+        let mut rem = n_chunks - ci;
+        let sp = sc[ci].as_ptr();
+        let dp = dc[ci].as_ptr();
+        unsafe {
+            core::arch::asm!(
+                ".fpu neon",
+                "vpush {{d0-d5}}",
+                "vdup.32 q2, {alpha}",
+                "2:",
+                "vld1.8 {{q0}}, [{sp}]!",
+                "vorr.i32 q0, q0, q2",
+                "vld1.8 {{q1}}, [{dp}]!",
+                "vceq.i32 q1, q0, q1",
+                "vand.i32 d2, d2, d3",
+                "vpmin.u32 d2, d2, d2",
+                "vmov.32 {eq}, d2[0]",
+                "adds {eq}, {eq}, #1",
+                "bne 3f",
+                "subs {rem}, {rem}, #1",
+                "bne 2b",
+                "b 4f",
+                "3:",
+                "vst1.8 {{q0}}, [{tp}]",
+                "4:",
+                "vpop {{d0-d5}}",
+                sp = inout(reg) sp => _,
+                dp = inout(reg) dp => _,
+                rem = inout(reg) rem,
+                tp = in(reg) tmp.as_mut_ptr(),
+                alpha = in(reg) 0xff00_0000_u32,
+                eq = out(reg) _,
+            );
+        }
+        if rem == 0 {
+            break;
+        }
+        let idx = n_chunks - rem;
+        let base = idx * 4;
+        for (j, (&val, d)) in tmp.iter().zip(dc[idx].iter_mut()).enumerate() {
+            if d.0 != val {
+                d.0 = val;
+                first = first.min(base + j);
+                last = last.max(base + j + 1);
+            }
+        }
+        ci = idx + 1;
+    }
+    let tail_base = sc.len() * 4;
+    for (ti, (px, d)) in st.as_chunks::<4>().0.iter().zip(dt.iter_mut()).enumerate() {
+        let val = bgra_word_to_argb(read_le_u32(px));
+        if d.0 != val {
+            d.0 = val;
+            first = first.min(tail_base + ti);
+            last = last.max(tail_base + ti + 1);
+        }
+    }
+    (first < last).then_some((first, last))
+}
+
 #[inline]
 fn diff_write_bgra_row(src: &[u8], dst: &mut [PixelArgb8888]) -> Option<(usize, usize)> {
     #[cfg(target_arch = "x86_64")]
@@ -677,6 +836,10 @@ fn diff_write_bgra_row(src: &[u8], dst: &mut [PixelArgb8888]) -> Option<(usize, 
     #[cfg(target_arch = "aarch64")]
     {
         return unsafe { diff_write_bgra_row_neon(src, dst) };
+    }
+    #[cfg(all(target_arch = "arm", target_os = "linux"))]
+    if crate::pixel::has_armv7_neon() {
+        return unsafe { diff_write_bgra_row_neon_armv7(src, dst) };
     }
     #[allow(unreachable_code)]
     {

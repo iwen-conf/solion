@@ -474,6 +474,19 @@ enum Kind {
     Keyboard,
 }
 
+/// Zero-overhead runtime counters tracking `evdev` activity, debounce effectiveness, and hotplugs.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct InputStats {
+    pub open_devices: usize,
+    pub raw_events: u64,
+    pub emitted_events: u64,
+    pub touch_bounces_suppressed: u64,
+    pub touch_jitter_filtered: u64,
+    pub switch_bounces_suppressed: u64,
+    pub predicted_touch_frames: u64,
+    pub hotplug_rescans: u64,
+}
+
 struct State {
     pos: Point,
     left: bool,
@@ -483,6 +496,7 @@ struct State {
     scale: f32,
     cfg: InputConfig,
     clock: Instant,
+    stats: InputStats,
     out: Vec<InputEvent>,
 }
 
@@ -730,6 +744,7 @@ impl Device {
         if sl.pending_down == Some(!down) {
             self.switches[idx].pending_down = None;
             self.switches[idx].due_mono = None;
+            s.stats.switch_bounces_suppressed = s.stats.switch_bounces_suppressed.saturating_add(1);
             return;
         }
         if down == sl.logical_down {
@@ -784,6 +799,7 @@ impl Device {
     }
 
     fn step(&mut self, ev: RawInputEvent, s: &mut State) {
+        s.stats.raw_events = s.stats.raw_events.saturating_add(1);
         let (is_kern, ts_us, mono) = s.event_ts(ev);
         (self.cur_kern, self.cur_ts_us, self.cur_mono) = (is_kern, ts_us, mono);
         self.flush_switches(true, is_kern, ts_us, mono, s);
@@ -945,7 +961,10 @@ impl Device {
             (n, sx, sy) = (n + 1, sx + sl.x as i64, sy + sl.y as i64);
         }
         if n == 0 {
-            if self.held {
+            if self.gesture == Gesture::BounceSuppress {
+                s.stats.touch_bounces_suppressed =
+                    s.stats.touch_bounces_suppressed.saturating_add(1);
+            } else if self.held {
                 self.last_touch_up = Some((s.pos, self.cur_kern, self.cur_ts_us));
             }
             self.motion.reset();
@@ -992,6 +1011,8 @@ impl Device {
                         source: PointerSource::Touch,
                     });
                     self.last_c = Some(c);
+                } else if dx.abs() > 0.0 || dy.abs() > 0.0 {
+                    s.stats.touch_jitter_filtered = s.stats.touch_jitter_filtered.saturating_add(1);
                 }
             }
             return;
@@ -1050,6 +1071,8 @@ impl Device {
             (self.last_fx, self.last_fy) = (fx, fy);
             (s.pos, self.last_r) = (c, Some(c));
             s.pending = Some((s.to_logical_subpixel(fx, fy), PointerSource::Touch));
+        } else if self.last_r.is_some_and(|p| p.x != cx || p.y != cy) {
+            s.stats.touch_jitter_filtered = s.stats.touch_jitter_filtered.saturating_add(1);
         }
     }
 }
@@ -1163,6 +1186,7 @@ impl InputManager {
             scale,
             cfg,
             clock: Instant::now(),
+            stats: InputStats::default(),
             out: Vec::new(),
         };
         let mut mgr = Self {
@@ -1216,6 +1240,8 @@ impl InputManager {
                 && ((px - d.last_fx).abs() > 0.1 || (py - d.last_fy).abs() > 0.1)
             {
                 (d.last_fx, d.last_fy) = (px, py);
+                self.state.stats.predicted_touch_frames =
+                    self.state.stats.predicted_touch_frames.saturating_add(1);
                 return Some(InputEvent::PointerMoved {
                     position: self.state.to_logical_subpixel(px, py),
                     source: PointerSource::Touch,
@@ -1312,6 +1338,18 @@ impl InputManager {
     }
     pub fn has_pointer_device(&self) -> bool {
         self.devs.iter().any(|d| matches!(d.kind, Kind::Mouse))
+    }
+
+    /// Returns cumulative input and anti-bounce telemetry counters.
+    pub fn stats(&self) -> InputStats {
+        let mut s = self.state.stats;
+        s.open_devices = self.devs.len();
+        s
+    }
+
+    /// Resets cumulative input and anti-bounce telemetry counters to zero.
+    pub fn reset_stats(&mut self) {
+        self.state.stats = InputStats::default();
     }
 
     /// Polls pending framework-agnostic [`InputEvent`]s into a newly allocated vector.
@@ -1426,6 +1464,11 @@ impl InputManager {
         } else {
             out.append(&mut self.state.out);
         }
+        self.state.stats.emitted_events = self
+            .state
+            .stats
+            .emitted_events
+            .saturating_add(out.len() as u64);
     }
 
     #[cfg(feature = "slint")]
@@ -1478,6 +1521,7 @@ impl InputManager {
         if dead != 0 {
             self.drop_nodes(dead);
         }
+        self.state.stats.hotplug_rescans = self.state.stats.hotplug_rescans.saturating_add(1);
         self.rescan_at = Instant::now();
     }
 }
@@ -1719,6 +1763,7 @@ mod tests {
             scale: 1.0,
             cfg: InputConfig::default(),
             clock: Instant::now(),
+            stats: InputStats::default(),
             out: Vec::new(),
         }
     }

@@ -15,7 +15,9 @@ use std::time::{Duration, Instant};
 
 use memmap2::{MmapMut, MmapOptions};
 
-use crate::damage::{self, DamageRegion, SavedCursorPatch};
+use crate::damage::{self, DamageRegion, Rect, SavedCursorPatch};
+use crate::flight_log::{LogLevel, record_log};
+use crate::g2d::G2dEngine;
 use crate::linux_backends::{DrmDumbDisplay, LinuxFbFallbackDisplay};
 use crate::pixel::PixelArgb8888;
 
@@ -148,6 +150,7 @@ pub struct Disp2Config {
     pub vsync_mode: VsyncMode,
     pub disable_legacy_fb0_layer: Option<(u32, u32)>,
     pub size_override: Option<(u32, u32)>,
+    pub render_size: Option<(u32, u32)>,
 }
 
 fn env_u32(name: &str) -> Option<u32> {
@@ -182,6 +185,7 @@ impl Default for Disp2Config {
             vsync_mode: VsyncMode::from_env(),
             disable_legacy_fb0_layer: Some((1, 0)),
             size_override: env_size("SOLION_SIZE").or_else(|| env_size("SLINT_DISP2_SIZE")),
+            render_size: env_size("SOLION_RENDER_SIZE"),
         }
     }
 }
@@ -245,6 +249,9 @@ pub trait DisplaySurface {
     }
     fn panel_milli_hz(&self) -> u32 {
         0
+    }
+    fn g2d_stats(&self) -> (bool, u64, u64) {
+        (false, 0, 0)
     }
 }
 
@@ -522,6 +529,14 @@ impl IonBuffer {
                 "DMA-BUF align/size",
             ));
         }
+        #[cfg(target_os = "linux")]
+        unsafe {
+            let _ = libc::posix_madvise(
+                mmap.as_ptr() as *mut libc::c_void,
+                bytes,
+                libc::POSIX_MADV_WILLNEED,
+            );
+        }
         Ok(Self {
             fd,
             mmap,
@@ -621,7 +636,11 @@ impl IonBuffer {
         let prev = self.last_warn_ms.load(Ordering::Relaxed);
         if count == 1 || now_ms.saturating_sub(prev) >= WARN_INTERVAL.as_millis() as u64 {
             self.last_warn_ms.store(now_ms, Ordering::Relaxed);
-            tracing::warn!("DMA_BUF_IOCTL_SYNC failed (total={count}): {err}");
+            record_log(
+                LogLevel::Warn,
+                "dma",
+                format!("DMA_BUF_IOCTL_SYNC failed (total={count}): {err}"),
+            );
         }
         Ok(())
     }
@@ -665,6 +684,9 @@ pub struct Disp2Display {
     back: usize,
     back_cpu_active: bool,
     info: Disp2Info,
+    panel_w: u32,
+    panel_h: u32,
+    g2d: Option<G2dEngine>,
     flips: u64,
     vsync_mode: VsyncMode,
     vsync: VsyncListener,
@@ -680,10 +702,14 @@ impl Disp2Display {
 
     pub fn open_with_config(c: Disp2Config) -> io::Result<Self> {
         let disp = open_rw(&c.disp_path)?;
-        let (w, h) = match c.size_override {
+        let (panel_w, panel_h) = match c.size_override {
             Some((w, h)) if w > 0 && h > 0 => (w, h),
             Some(_) => return Err(err_in("size_override must be > 0")),
             None => query_size(disp.as_raw_fd(), c.screen_id)?,
+        };
+        let (w, h) = match c.render_size {
+            Some((rw, rh)) if rw > 0 && rh > 0 => (rw.min(panel_w), rh.min(panel_h)),
+            _ => (panel_w, panel_h),
         };
         let n = (w as usize)
             .checked_mul(h as usize)
@@ -726,6 +752,7 @@ impl Disp2Display {
         if c.vsync_mode == VsyncMode::On {
             vsync.set_enabled(disp.as_raw_fd(), true);
         }
+        let g2d = G2dEngine::probe_from_env();
         let info = Disp2Info {
             width: w,
             height: h,
@@ -733,10 +760,21 @@ impl Disp2Display {
             channel: c.channel,
             layer_id: c.layer_id,
             zorder: c.zorder,
-            heap_name,
+            heap_name: heap_name.clone(),
             heap_id,
             dmabuf_fds: [bufs[0].fd.as_raw_fd(), bufs[1].fd.as_raw_fd()],
         };
+        record_log(
+            LogLevel::Info,
+            "disp2",
+            format!(
+                "opened render={w}x{h} panel={panel_w}x{panel_h} heap={heap_name} ch={} lyr={} z={} g2d={}",
+                c.channel,
+                c.layer_id,
+                c.zorder,
+                g2d.as_ref().is_some_and(|g| g.is_available()),
+            ),
+        );
         Ok(Self {
             _alloc_dev,
             disp,
@@ -744,6 +782,9 @@ impl Disp2Display {
             back: 0,
             back_cpu_active: false,
             info,
+            panel_w,
+            panel_h,
+            g2d,
             flips: 0,
             vsync_mode: c.vsync_mode,
             vsync,
@@ -814,6 +855,19 @@ impl DisplaySurface for Disp2Display {
     fn panel_milli_hz(&self) -> u32 {
         self.vsync.milli_hz
     }
+    fn g2d_stats(&self) -> (bool, u64, u64) {
+        match self.g2d {
+            Some(ref g) => {
+                let st = g.stats();
+                (
+                    st.available,
+                    st.blits.saturating_add(st.fills),
+                    st.fallbacks,
+                )
+            }
+            None => (false, 0, 0),
+        }
+    }
 
     fn front_pixels(&self) -> Option<Vec<u32>> {
         let front = &self.bufs[self.back ^ 1];
@@ -862,8 +916,10 @@ impl DisplaySurface for Disp2Display {
                             if self.vsync.consecutive_timeouts >= 3 {
                                 self.vsync.set_enabled(self.disp.as_raw_fd(), false);
                                 self.vsync.supported = false;
-                                tracing::warn!(
-                                    "Disp2 VSync uevents silent after 3 waits; disabling to avoid stalls"
+                                record_log(
+                                    LogLevel::Warn,
+                                    "vsync",
+                                    "Disp2 VSync uevents silent after 3 waits; disabling to avoid stalls",
                                 );
                             }
                         }
@@ -892,7 +948,14 @@ impl DisplaySurface for Disp2Display {
                 i.screen_id,
                 i.channel,
                 i.layer_id,
-                Some((i.zorder, i.width, i.height, dma_fd)),
+                Some((
+                    i.zorder,
+                    i.width,
+                    i.height,
+                    self.panel_w,
+                    self.panel_h,
+                    dma_fd,
+                )),
             )?;
         }
         self.back ^= 1;
@@ -905,6 +968,21 @@ impl DisplaySurface for Disp2Display {
     fn mirror_back_to_other(&mut self) -> io::Result<()> {
         let [a, b] = &mut self.bufs;
         let (s, d) = if self.back == 0 { (&*a, b) } else { (&*b, a) };
+        let full = Rect::new(0, 0, self.info.width, self.info.height);
+        if let Some(ref g2d) = self.g2d
+            && matches!(
+                g2d.blit_dmabuf_rect(
+                    s.fd.as_raw_fd(),
+                    d.fd.as_raw_fd(),
+                    self.info.width,
+                    self.info.height,
+                    full,
+                ),
+                Ok(true)
+            )
+        {
+            return Ok(());
+        }
         let _ = s.sync_checked(true, DMA_SYNC_READ, false);
         let _ = d.sync_checked(true, DMA_SYNC_RW, false);
         d.mmap.copy_from_slice(&s.mmap);
@@ -918,14 +996,37 @@ impl DisplaySurface for Disp2Display {
         region: &DamageRegion,
         front_patch: Option<&SavedCursorPatch>,
     ) -> io::Result<usize> {
-        let w = self.info.width as usize;
+        let (w, h) = (self.info.width, self.info.height);
         let [a, b] = &mut self.bufs;
         let (front, back) = if self.back == 0 { (b, a) } else { (a, b) };
-        let _ = front.sync_checked(true, DMA_SYNC_READ, false);
-        let bytes = region.copy_between_surfaces(front.px_ref(), w, back.px(), w);
-        let _ = front.sync_checked(false, DMA_SYNC_READ, false);
+        let mut bytes = 0usize;
+        let mut cpu_pending = DamageRegion::EMPTY;
+        if let Some(ref g2d) = self.g2d {
+            for &rect in region.as_slice() {
+                if matches!(
+                    g2d.blit_dmabuf_rect(front.fd.as_raw_fd(), back.fd.as_raw_fd(), w, h, rect),
+                    Ok(true)
+                ) {
+                    bytes = bytes.saturating_add(rect.area() as usize * 4);
+                } else {
+                    cpu_pending.add(rect);
+                }
+            }
+        } else {
+            cpu_pending = *region;
+        }
+        if !cpu_pending.is_empty() {
+            let _ = front.sync_checked(true, DMA_SYNC_READ, false);
+            bytes = bytes.saturating_add(cpu_pending.copy_between_surfaces(
+                front.px_ref(),
+                w as usize,
+                back.px(),
+                w as usize,
+            ));
+            let _ = front.sync_checked(false, DMA_SYNC_READ, false);
+        }
         if let Some(p) = front_patch {
-            damage::restore_patch(back.px(), w, p);
+            damage::restore_patch(back.px(), w as usize, p);
         }
         Ok(bytes)
     }
@@ -1123,13 +1224,14 @@ fn set_cfg(
     scn: u32,
     ch: u32,
     lyr: u32,
-    en: Option<(u8, u32, u32, RawFd)>,
+    en: Option<(u8, u32, u32, u32, u32, RawFd)>,
 ) -> io::Result<()> {
     let mut c = AlignedLayerCfg([0u32; 62]);
-    if let Some((z, w, h, dma)) = en {
+    if let Some((z, src_w, src_h, dst_w, dst_h, dma)) = en {
         c.0[1] = u32::from_le_bytes([z, 1, 255, 0]);
-        (c.0[4], c.0[5], c.0[8], c.0[9], c.0[10]) = (w, h, dma as u32, w, h);
-        (c.0[19], c.0[27], c.0[29], c.0[58]) = (DISP_BT601_F, w, h, 1);
+        // Source crop window matches render size; screen_win (27, 29) uses panel size for DE2 VSU/GSU scaling.
+        (c.0[4], c.0[5], c.0[8], c.0[9], c.0[10]) = (src_w, src_h, dma as u32, src_w, src_h);
+        (c.0[19], c.0[27], c.0[29], c.0[58]) = (DISP_BT601_F, dst_w, dst_h, 1);
     }
     (c.0[59], c.0[60]) = (ch, lyr);
     let mut args = [

@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use crate::damage::{self, DamageRegion, Point, Rect, SavedCursorPatch};
 use crate::disp2::DisplaySurface;
 use crate::error::Error;
+use crate::input::InputStats;
 use crate::pixel::{Canvas2d, PixelArgb8888};
 
 const RING_CAP: usize = 128;
@@ -101,27 +102,62 @@ pub struct LatencyStats {
     pub max_us: u64,
 }
 
+/// Overall health grade derived from rolling telemetry, slow-frame ratio, and DMA sync errors.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum HealthGrade {
+    #[default]
+    Healthy,
+    Degraded,
+    Critical,
+}
+
+impl HealthGrade {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Healthy => "healthy",
+            Self::Degraded => "degraded",
+            Self::Critical => "critical",
+        }
+    }
+}
+
 /// Field-diagnostics snapshot serialized atomically to `/tmp/solion-stats.json`.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct TelemetrySnapshot {
+    pub version: &'static str,
+    pub health: HealthGrade,
     pub backend: &'static str,
     pub mode: PresentMode,
     pub width: u32,
     pub height: u32,
+    pub uptime_ms: u64,
     pub total_frames: u64,
     pub presented_frames: u64,
     pub skipped_frames: u64,
+    pub skip_ratio_permille: u32,
+    pub slow_frames_over_16ms: u64,
     pub flips: u64,
     pub dma_sync_errors: u64,
     pub vsync_waits: u64,
+    pub vsync_active: bool,
+    pub vsync_transitions: u64,
     pub panel_milli_hz: u32,
     pub delivered_fps_milli: u32,
     pub dirty_bytes_total: u64,
+    pub avg_dirty_bytes: u64,
     pub samples: usize,
     pub render: LatencyStats,
     pub present: LatencyStats,
     pub vsync_wait: LatencyStats,
     pub frame_jitter: LatencyStats,
+    pub input: InputStats,
+    pub simd_tier: &'static str,
+    pub worker_threads: usize,
+    pub parallel_jobs: u64,
+    pub g2d_available: bool,
+    pub g2d_ops: u64,
+    pub g2d_fallbacks: u64,
+    pub log_seq: u64,
 }
 
 impl TelemetrySnapshot {
@@ -133,29 +169,45 @@ impl TelemetrySnapshot {
         };
         format!(
             concat!(
-                "{{\"backend\":\"{}\",\"mode\":\"{}\",\"width\":{},\"height\":{},",
+                "{{\"version\":\"{}\",\"health\":\"{}\",\"backend\":\"{}\",\"mode\":\"{}\",",
+                "\"width\":{},\"height\":{},\"uptime_ms\":{},",
                 "\"total_frames\":{},\"presented_frames\":{},\"skipped_frames\":{},",
+                "\"skip_ratio_permille\":{},\"slow_frames_over_16ms\":{},",
                 "\"flips\":{},\"dma_sync_errors\":{},\"vsync_waits\":{},",
-                "\"panel_hz\":{:.2},\"delivered_fps\":{:.2},\"dirty_bytes_total\":{},",
-                "\"samples\":{},",
+                "\"vsync_active\":{},\"vsync_transitions\":{},",
+                "\"panel_hz\":{:.2},\"delivered_fps\":{:.2},",
+                "\"dirty_bytes_total\":{},\"avg_dirty_bytes\":{},\"samples\":{},",
                 "\"render_us\":{{\"min\":{},\"p50\":{},\"p95\":{},\"max\":{}}},",
                 "\"present_us\":{{\"min\":{},\"p50\":{},\"p95\":{},\"max\":{}}},",
                 "\"vsync_wait_us\":{{\"min\":{},\"p50\":{},\"p95\":{},\"max\":{}}},",
-                "\"jitter_us\":{{\"min\":{},\"p50\":{},\"p95\":{},\"max\":{}}}}}\n"
+                "\"jitter_us\":{{\"min\":{},\"p50\":{},\"p95\":{},\"max\":{}}},",
+                "\"input\":{{\"devices\":{},\"raw_events\":{},\"emitted_events\":{},",
+                "\"touch_bounces\":{},\"touch_jitter\":{},\"key_bounces\":{},",
+                "\"predicted_moves\":{},\"hotplug_rescans\":{}}},",
+                "\"simd_tier\":\"{}\",\"worker_threads\":{},\"parallel_jobs\":{},",
+                "\"g2d_available\":{},\"g2d_ops\":{},\"g2d_fallbacks\":{},\"log_seq\":{}}}\n"
             ),
+            self.version,
+            self.health.as_str(),
             self.backend,
             mode,
             self.width,
             self.height,
+            self.uptime_ms,
             self.total_frames,
             self.presented_frames,
             self.skipped_frames,
+            self.skip_ratio_permille,
+            self.slow_frames_over_16ms,
             self.flips,
             self.dma_sync_errors,
             self.vsync_waits,
+            self.vsync_active,
+            self.vsync_transitions,
             self.panel_milli_hz as f64 / 1000.0,
             self.delivered_fps_milli as f64 / 1000.0,
             self.dirty_bytes_total,
+            self.avg_dirty_bytes,
             self.samples,
             self.render.min_us,
             self.render.p50_us,
@@ -173,6 +225,21 @@ impl TelemetrySnapshot {
             self.frame_jitter.p50_us,
             self.frame_jitter.p95_us,
             self.frame_jitter.max_us,
+            self.input.open_devices,
+            self.input.raw_events,
+            self.input.emitted_events,
+            self.input.touch_bounces_suppressed,
+            self.input.touch_jitter_filtered,
+            self.input.switch_bounces_suppressed,
+            self.input.predicted_touch_frames,
+            self.input.hotplug_rescans,
+            self.simd_tier,
+            self.worker_threads,
+            self.parallel_jobs,
+            self.g2d_available,
+            self.g2d_ops,
+            self.g2d_fallbacks,
+            self.log_seq,
         )
     }
 }
@@ -309,6 +376,21 @@ fn default_stats_path(backend_name: &str) -> Option<PathBuf> {
     }
 }
 
+fn default_log_path(backend_name: &str) -> Option<PathBuf> {
+    if let Ok(v) = std::env::var("SOLION_LOG_PATH") {
+        let t = v.trim();
+        if t.is_empty() || t == "0" || t.eq_ignore_ascii_case("off") {
+            return None;
+        }
+        return Some(PathBuf::from(t));
+    }
+    if backend_name == "headless" {
+        None
+    } else {
+        Some(PathBuf::from("/tmp/solion-events.jsonl"))
+    }
+}
+
 fn default_stats_interval() -> Duration {
     let ms = std::env::var("SOLION_STATS_INTERVAL_MS")
         .ok()
@@ -384,27 +466,37 @@ pub struct FrameComposer {
     frames: u64,
     presented_frames: u64,
     skipped_frames: u64,
+    slow_frames_over_16ms: u64,
     vsync_waits: u64,
+    vsync_active: bool,
+    vsync_transitions: u64,
+    input_stats: InputStats,
     dirty_bytes_total: u64,
     ring: LatencyRing,
+    created_at: Instant,
     stats_path: Option<PathBuf>,
+    log_path: Option<PathBuf>,
     capture_trigger_path: Option<PathBuf>,
     stats_interval: Duration,
     last_stats_flush: Instant,
+    last_slow_log_at: Option<Instant>,
     last_flushed_frame: u64,
     last_flushed_presented: u64,
+    last_flushed_log_seq: u64,
 }
 
 impl FrameComposer {
     pub fn new(surface: Box<dyn DisplaySurface>, present_mode: PresentMode) -> Self {
         let (w, h) = (surface.width(), surface.height());
         let stats_path = default_stats_path(surface.backend_name());
+        let log_path = default_log_path(surface.backend_name());
         let capture_trigger_path = {
             let v = std::env::var("SOLION_CAPTURE_TRIGGER")
                 .unwrap_or_else(|_| DEFAULT_CAPTURE_TRIGGER.to_string());
             let t = v.trim();
             (!t.is_empty() && t != "0").then(|| PathBuf::from(t))
         };
+        let now = Instant::now();
         Self {
             surface,
             present_mode,
@@ -419,16 +511,36 @@ impl FrameComposer {
             frames: 0,
             presented_frames: 0,
             skipped_frames: 0,
+            slow_frames_over_16ms: 0,
             vsync_waits: 0,
+            vsync_active: false,
+            vsync_transitions: 0,
+            input_stats: InputStats::default(),
             dirty_bytes_total: 0,
             ring: LatencyRing::new(),
+            created_at: now,
             stats_path,
+            log_path,
             capture_trigger_path,
             stats_interval: default_stats_interval(),
-            last_stats_flush: Instant::now(),
+            last_stats_flush: now,
+            last_slow_log_at: None,
             last_flushed_frame: 0,
             last_flushed_presented: 0,
+            last_flushed_log_seq: 0,
         }
+    }
+
+    /// Attaches live VSync hysteresis and `evdev` anti-bounce counters for telemetry snapshots.
+    pub fn attach_runtime_stats(
+        &mut self,
+        vsync_active: bool,
+        vsync_transitions: u64,
+        input: InputStats,
+    ) {
+        self.vsync_active = vsync_active;
+        self.vsync_transitions = vsync_transitions;
+        self.input_stats = input;
     }
 
     pub fn set_stats_path(&mut self, path: Option<PathBuf>) {
@@ -469,25 +581,67 @@ impl FrameComposer {
             .presented_frames
             .saturating_sub(self.last_flushed_presented);
         let delivered_fps_milli = (dp.saturating_mul(1_000_000) / elapsed_ms).min(u32::MAX as u64);
+        let flips = self.surface.flip_count();
+        let dma_sync_errors = self.surface.dma_sync_errors();
+        let render = LatencyRing::stats(&self.ring.render, self.ring.len);
+        let present = LatencyRing::stats(&self.ring.present, self.ring.len);
+        let vsync_wait = LatencyRing::stats(&self.ring.vsync, self.ring.len);
+        let frame_jitter = LatencyRing::stats(&self.ring.jitter, self.ring.jitter_len);
+        let skip_ratio_permille = self
+            .skipped_frames
+            .saturating_mul(1000)
+            .checked_div(self.frames)
+            .unwrap_or(0) as u32;
+        let avg_dirty_bytes = self
+            .dirty_bytes_total
+            .checked_div(self.presented_frames)
+            .unwrap_or(0);
+        let health = if dma_sync_errors > 0 && self.presented_frames > 0 && flips == 0 {
+            HealthGrade::Critical
+        } else if dma_sync_errors > 0
+            || (self.presented_frames >= 10
+                && self.slow_frames_over_16ms.saturating_mul(20) > self.presented_frames)
+            || (self.ring.jitter_len >= 10 && frame_jitter.p95_us > 8_000)
+        {
+            HealthGrade::Degraded
+        } else {
+            HealthGrade::Healthy
+        };
         TelemetrySnapshot {
+            version: env!("CARGO_PKG_VERSION"),
+            health,
             backend: self.surface.backend_name(),
             mode: self.present_mode,
             width: self.surface.width(),
             height: self.surface.height(),
+            uptime_ms: self.created_at.elapsed().as_millis().min(u64::MAX as u128) as u64,
             total_frames: self.frames,
             presented_frames: self.presented_frames,
             skipped_frames: self.skipped_frames,
-            flips: self.surface.flip_count(),
-            dma_sync_errors: self.surface.dma_sync_errors(),
+            skip_ratio_permille,
+            slow_frames_over_16ms: self.slow_frames_over_16ms,
+            flips,
+            dma_sync_errors,
             vsync_waits: self.vsync_waits,
+            vsync_active: self.vsync_active,
+            vsync_transitions: self.vsync_transitions,
             panel_milli_hz: self.surface.panel_milli_hz(),
             delivered_fps_milli: delivered_fps_milli as u32,
             dirty_bytes_total: self.dirty_bytes_total,
+            avg_dirty_bytes,
             samples: self.ring.len,
-            render: LatencyRing::stats(&self.ring.render, self.ring.len),
-            present: LatencyRing::stats(&self.ring.present, self.ring.len),
-            vsync_wait: LatencyRing::stats(&self.ring.vsync, self.ring.len),
-            frame_jitter: LatencyRing::stats(&self.ring.jitter, self.ring.jitter_len),
+            render,
+            present,
+            vsync_wait,
+            frame_jitter,
+            input: self.input_stats,
+            simd_tier: crate::diagnostics::detected_simd_tier(),
+            worker_threads: crate::parallel::worker_count(),
+            parallel_jobs: crate::parallel::parallel_job_count(),
+            g2d_available: self.surface.g2d_stats().0,
+            g2d_ops: self.surface.g2d_stats().1,
+            g2d_fallbacks: self.surface.g2d_stats().2,
+            log_seq: crate::flight_log::log_sequence(),
         }
     }
 
@@ -533,6 +687,18 @@ impl FrameComposer {
             self.last_flushed_frame = self.frames;
             self.last_flushed_presented = self.presented_frames;
         }
+        if let Some(ref lpath) = self.log_path {
+            let cur_seq = crate::flight_log::log_sequence();
+            if cur_seq > self.last_flushed_log_seq
+                && crate::flight_log::flush_logs_jsonl_bounded(
+                    lpath,
+                    crate::flight_log::DEFAULT_LOG_MAX_BYTES,
+                )
+                .is_ok()
+            {
+                self.last_flushed_log_seq = cur_seq;
+            }
+        }
         if let Some(ref trigger) = self.capture_trigger_path
             && trigger.exists()
         {
@@ -568,6 +734,28 @@ impl FrameComposer {
         if t.presented {
             self.presented_frames = self.presented_frames.saturating_add(1);
             self.dirty_bytes_total = self.dirty_bytes_total.saturating_add(t.dirty_bytes as u64);
+            if t.render_us.saturating_add(t.present_us) > 16_667 {
+                self.slow_frames_over_16ms = self.slow_frames_over_16ms.saturating_add(1);
+                let now = Instant::now();
+                let should_log = self
+                    .last_slow_log_at
+                    .is_none_or(|prev| now.duration_since(prev) >= Duration::from_secs(1));
+                if should_log {
+                    self.last_slow_log_at = Some(now);
+                    crate::flight_log::record_log(
+                        crate::flight_log::LogLevel::Warn,
+                        "frame",
+                        format!(
+                            "slow frame #{} render={}us present={}us vsync={}us dirty={}B",
+                            t.frame_index,
+                            t.render_us,
+                            t.present_us,
+                            t.vsync_wait_us,
+                            t.dirty_bytes
+                        ),
+                    );
+                }
+            }
             if t.vsync_wait_us > 0 {
                 self.vsync_waits = self.vsync_waits.saturating_add(1);
             }

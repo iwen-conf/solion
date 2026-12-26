@@ -214,6 +214,63 @@ unsafe fn blend_avx2(s: &mut [PixelArgb8888], inv: u32, rb: u32, g: u32) {
     blend_4wide(tail, inv, rb, g);
 }
 
+#[cfg(all(target_arch = "arm", target_os = "linux"))]
+#[inline]
+pub(crate) fn has_armv7_neon() -> bool {
+    use core::sync::atomic::{AtomicU8, Ordering};
+    static CACHED: AtomicU8 = AtomicU8::new(0);
+    match CACHED.load(Ordering::Relaxed) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
+    const HWCAP_NEON: libc::c_ulong = 1 << 12; // 4096
+    let has = (unsafe { libc::getauxval(libc::AT_HWCAP) } & HWCAP_NEON) != 0;
+    CACHED.store(if has { 2 } else { 1 }, Ordering::Relaxed);
+    has
+}
+
+#[cfg(all(target_arch = "arm", target_os = "linux"))]
+unsafe fn blend_neon_armv7(s: &mut [PixelArgb8888], inv: u32, rb: u32, g: u32) {
+    let n = s.len() / 4;
+    if n > 0 {
+        let ptr = s.as_mut_ptr().cast::<u8>();
+        let cnt = n;
+        let src_word = 0xff00_0000 | rb | (g << 8);
+        let inv_b = inv as u8;
+        unsafe {
+            core::arch::asm!(
+                ".fpu neon",
+                "vpush {{d0-d11}}",
+                "vdup.8 d4, {inv}",
+                "vdup.16 q3, {half}",
+                "vdup.32 q4, {src}",
+                "2:",
+                "vld1.8 {{q0}}, [{ptr}]",
+                "vmull.u8 q5, d0, d4",
+                "vadd.i16 q5, q5, q3",
+                "vsra.u16 q5, q5, #8",
+                "vshrn.i16 d0, q5, #8",
+                "vmull.u8 q5, d1, d4",
+                "vadd.i16 q5, q5, q3",
+                "vsra.u16 q5, q5, #8",
+                "vshrn.i16 d1, q5, #8",
+                "vqadd.u8 q0, q0, q4",
+                "vst1.8 {{q0}}, [{ptr}]!",
+                "subs {cnt}, {cnt}, #1",
+                "bne 2b",
+                "vpop {{d0-d11}}",
+                ptr = inout(reg) ptr => _,
+                cnt = inout(reg) cnt => _,
+                inv = in(reg) inv_b,
+                half = in(reg) 128u32,
+                src = in(reg) src_word,
+            );
+        }
+    }
+    blend_4wide(&mut s[n * 4..], inv, rb, g);
+}
+
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
 unsafe fn blend_neon(s: &mut [PixelArgb8888], inv: u32, rb: u32, g: u32) {
@@ -221,7 +278,7 @@ unsafe fn blend_neon(s: &mut [PixelArgb8888], inv: u32, rb: u32, g: u32) {
     let (cs, tail) = s.as_chunks_mut::<4>();
     let v_inv = vdup_n_u8(inv as u8);
     let v_half = vdupq_n_u16(128);
-    let v_src = vdupq_n_u32(0xff00_0000 | rb | (g << 8));
+    let v_src = vreinterpretq_u8_u32(vdupq_n_u32(0xff00_0000 | rb | (g << 8)));
     for c in cs {
         let ptr = c.as_mut_ptr().cast::<u8>();
         unsafe {
@@ -229,16 +286,11 @@ unsafe fn blend_neon(s: &mut [PixelArgb8888], inv: u32, rb: u32, g: u32) {
             let lo = vget_low_u8(px);
             let hi = vget_high_u8(px);
             let t_lo = vaddq_u16(vmull_u8(lo, v_inv), v_half);
-            let r_lo = vshrn_n_u16(vaddq_u16(t_lo, vshrq_n_u16(t_lo, 8)), 8);
+            let r_lo = vshrn_n_u16(vsraq_n_u16(t_lo, t_lo, 8), 8);
             let t_hi = vaddq_u16(vmull_u8(hi, v_inv), v_half);
-            let r_hi = vshrn_n_u16(vaddq_u16(t_hi, vshrq_n_u16(t_hi, 8)), 8);
-            let scaled = vreinterpretq_u32_u8(vcombine_u8(r_lo, r_hi));
-            // Keep alpha lane 0xff via v_src; add premultiplied RGB channels.
-            let rgb_scaled = vandq_u32(scaled, vdupq_n_u32(0x00ff_ffff));
-            let out = vaddq_u8(
-                vreinterpretq_u8_u32(rgb_scaled),
-                vreinterpretq_u8_u32(v_src),
-            );
+            let r_hi = vshrn_n_u16(vsraq_n_u16(t_hi, t_hi, 8), 8);
+            // Saturating add keeps alpha lane at 0xff while adding premultiplied RGB.
+            let out = vqaddq_u8(vcombine_u8(r_lo, r_hi), v_src);
             vst1q_u8(ptr, out);
         }
     }
@@ -254,6 +306,11 @@ pub(crate) fn blend_span(s: &mut [PixelArgb8888], inv: u32, rb: u32, g: u32) {
     #[cfg(target_arch = "aarch64")]
     {
         unsafe { blend_neon(s, inv, rb, g) };
+        return;
+    }
+    #[cfg(all(target_arch = "arm", target_os = "linux"))]
+    if has_armv7_neon() {
+        unsafe { blend_neon_armv7(s, inv, rb, g) };
         return;
     }
     #[allow(unreachable_code)]
@@ -328,18 +385,44 @@ impl<'a> Canvas2d<'a> {
 
     pub fn clear(&mut self, c: PremulColor) {
         let px = PixelArgb8888::from_rgb_u8(c.red, c.green, c.blue);
-        if self.stride == self.width.max(0) as usize {
-            let len = (self.height.max(0) as usize * self.stride).min(self.pixels.len());
-            self.pixels[..len].fill(px);
+        let h = self.height.max(0) as usize;
+        let w = self.width.max(0) as usize;
+        let stride = self.stride;
+        if stride == w {
+            let len = (h * stride).min(self.pixels.len());
+            if len >= crate::parallel::MIN_PARALLEL_PIXELS && crate::parallel::worker_count() > 1 {
+                let ptr = self.pixels.as_mut_ptr() as usize;
+                crate::parallel::par_for_row_bands(h, len, |_, y0, y1| {
+                    let s0 = y0 * stride;
+                    let s1 = (y1 * stride).min(len);
+                    if s0 < s1 {
+                        let band = unsafe {
+                            core::slice::from_raw_parts_mut(
+                                (ptr as *mut PixelArgb8888).add(s0),
+                                s1 - s0,
+                            )
+                        };
+                        band.fill(px);
+                    }
+                });
+            } else {
+                self.pixels[..len].fill(px);
+            }
             return;
         }
-        let w = self.width.max(0) as usize;
-        for y in 0..self.height.max(0) as usize {
-            let row = y * self.stride;
-            if row + w <= self.pixels.len() {
-                self.pixels[row..row + w].fill(px);
+        let plen = self.pixels.len();
+        let ptr = self.pixels.as_mut_ptr() as usize;
+        crate::parallel::par_for_row_bands(h, w.saturating_mul(h), |_, y0, y1| {
+            for y in y0..y1 {
+                let row = y * stride;
+                if row + w <= plen {
+                    let dst = unsafe {
+                        core::slice::from_raw_parts_mut((ptr as *mut PixelArgb8888).add(row), w)
+                    };
+                    dst.fill(px);
+                }
             }
-        }
+        });
     }
 
     #[inline]
@@ -363,16 +446,40 @@ impl<'a> Canvas2d<'a> {
             return;
         };
         let (x0, y0, x1, y1) = (x0 as usize, y0 as usize, x1 as usize, y1 as usize);
-        if x0 == 0 && x1 == self.width as usize && self.stride == x1 {
-            blend_span_premul(&mut self.pixels[y0 * self.stride..y1 * self.stride], pm);
-            return;
-        }
+        let rw = x1 - x0;
+        let rh = y1 - y0;
+        let area = rw.saturating_mul(rh);
+        let stride = self.stride;
         let ((inv, rb, g), px) = (
             pack_pm(pm),
             PixelArgb8888::from_rgb_u8(pm.red, pm.green, pm.blue),
         );
+        if area >= crate::parallel::MIN_PARALLEL_PIXELS && crate::parallel::worker_count() > 1 {
+            let ptr = self.pixels.as_mut_ptr() as usize;
+            crate::parallel::par_for_row_bands(rh, area, |_, r0, r1| {
+                for r in r0..r1 {
+                    let y = y0 + r;
+                    let row = unsafe {
+                        core::slice::from_raw_parts_mut(
+                            (ptr as *mut PixelArgb8888).add(y * stride + x0),
+                            rw,
+                        )
+                    };
+                    if pm.alpha == 255 {
+                        row.fill(px);
+                    } else {
+                        blend_span(row, inv, rb, g);
+                    }
+                }
+            });
+            return;
+        }
+        if x0 == 0 && x1 == self.width as usize && stride == x1 {
+            blend_span_premul(&mut self.pixels[y0 * stride..y1 * stride], pm);
+            return;
+        }
         for y in y0..y1 {
-            let row = &mut self.pixels[y * self.stride + x0..y * self.stride + x1];
+            let row = &mut self.pixels[y * stride + x0..y * stride + x1];
             if pm.alpha == 255 {
                 row.fill(px);
             } else {
@@ -595,7 +702,222 @@ impl<'a> Canvas2d<'a> {
     }
 }
 
-pub fn blit_alpha_row(
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn blit_alpha_row_avx2(
+    dst: &mut [PixelArgb8888],
+    mask: &[u8],
+    op: PixelArgb8888,
+    rb: u32,
+    g: u32,
+    ta: u32,
+) {
+    use core::arch::x86_64::*;
+    let n = dst.len().min(mask.len());
+    let (dc, dt) = dst[..n].as_chunks_mut::<8>();
+    let (mc, mt) = mask[..n].as_chunks::<8>();
+    let v_op = _mm256_set1_epi32(op.0 as i32);
+    let v_half = _mm256_set1_epi16(128);
+    let v_255 = _mm256_set1_epi16(255);
+    let v_ta = _mm256_set1_epi16(ta as i16);
+    let v_src_px = _mm256_set_epi16(
+        0xff,
+        ((rb >> 16) & 0xff) as i16,
+        (g & 0xff) as i16,
+        (rb & 0xff) as i16,
+        0xff,
+        ((rb >> 16) & 0xff) as i16,
+        (g & 0xff) as i16,
+        (rb & 0xff) as i16,
+        0xff,
+        ((rb >> 16) & 0xff) as i16,
+        (g & 0xff) as i16,
+        (rb & 0xff) as i16,
+        0xff,
+        ((rb >> 16) & 0xff) as i16,
+        (g & 0xff) as i16,
+        (rb & 0xff) as i16,
+    );
+    let v_alpha_mask = _mm256_set1_epi32(0xff00_0000_u32 as i32);
+    let v_zero = _mm256_setzero_si256();
+    let div255_v = |x: __m256i| -> __m256i {
+        let t = _mm256_add_epi16(x, v_half);
+        _mm256_srli_epi16(_mm256_add_epi16(t, _mm256_srli_epi16(t, 8)), 8)
+    };
+    for (d8, m8) in dc.iter_mut().zip(mc) {
+        let mword = u64::from_ne_bytes(*m8);
+        if mword == 0 {
+            continue;
+        }
+        unsafe {
+            let ptr = d8.as_mut_ptr().cast::<__m256i>();
+            if ta == 255 && mword == u64::MAX {
+                _mm256_storeu_si256(ptr, v_op);
+                continue;
+            }
+            let sa_lo_4 = _mm256_setr_epi16(
+                m8[0] as i16,
+                m8[0] as i16,
+                m8[0] as i16,
+                m8[0] as i16,
+                m8[1] as i16,
+                m8[1] as i16,
+                m8[1] as i16,
+                m8[1] as i16,
+                m8[2] as i16,
+                m8[2] as i16,
+                m8[2] as i16,
+                m8[2] as i16,
+                m8[3] as i16,
+                m8[3] as i16,
+                m8[3] as i16,
+                m8[3] as i16,
+            );
+            let sa_hi_4 = _mm256_setr_epi16(
+                m8[4] as i16,
+                m8[4] as i16,
+                m8[4] as i16,
+                m8[4] as i16,
+                m8[5] as i16,
+                m8[5] as i16,
+                m8[5] as i16,
+                m8[5] as i16,
+                m8[6] as i16,
+                m8[6] as i16,
+                m8[6] as i16,
+                m8[6] as i16,
+                m8[7] as i16,
+                m8[7] as i16,
+                m8[7] as i16,
+                m8[7] as i16,
+            );
+            let (sa_lo, sa_hi) = if ta == 255 {
+                (sa_lo_4, sa_hi_4)
+            } else {
+                (
+                    div255_v(_mm256_mullo_epi16(sa_lo_4, v_ta)),
+                    div255_v(_mm256_mullo_epi16(sa_hi_4, v_ta)),
+                )
+            };
+            let da_lo = _mm256_sub_epi16(v_255, sa_lo);
+            let da_hi = _mm256_sub_epi16(v_255, sa_hi);
+            let dst_lo = _mm256_cvtepu8_epi16(_mm_loadu_si128(d8.as_ptr().cast::<__m128i>()));
+            let dst_hi =
+                _mm256_cvtepu8_epi16(_mm_loadu_si128(d8.as_ptr().add(4).cast::<__m128i>()));
+            let blend_lo = div255_v(_mm256_add_epi16(
+                _mm256_mullo_epi16(v_src_px, sa_lo),
+                _mm256_mullo_epi16(dst_lo, da_lo),
+            ));
+            let blend_hi = div255_v(_mm256_add_epi16(
+                _mm256_mullo_epi16(v_src_px, sa_hi),
+                _mm256_mullo_epi16(dst_hi, da_hi),
+            ));
+            let packed = _mm256_permute4x64_epi64::<0xD8>(_mm256_packus_epi16(blend_lo, blend_hi));
+            let out = _mm256_or_si256(packed, v_alpha_mask);
+            // Keep dst untouched wherever effective coverage `sa == 0`.
+            let nz_lo = _mm256_cmpgt_epi16(sa_lo, v_zero);
+            let nz_hi = _mm256_cmpgt_epi16(sa_hi, v_zero);
+            let write_mask = _mm256_permute4x64_epi64::<0xD8>(_mm256_packs_epi16(nz_lo, nz_hi));
+            let cur = _mm256_loadu_si256(ptr);
+            _mm256_storeu_si256(ptr, _mm256_blendv_epi8(cur, out, write_mask));
+        }
+    }
+    blit_alpha_row_scalar(dt, mt, op, rb, g, ta);
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn blit_alpha_row_neon(
+    dst: &mut [PixelArgb8888],
+    mask: &[u8],
+    op: PixelArgb8888,
+    rb: u32,
+    g: u32,
+    ta: u32,
+) {
+    use core::arch::aarch64::*;
+    let n = dst.len().min(mask.len());
+    let (dc, dt) = dst[..n].as_chunks_mut::<4>();
+    let (mc, mt) = mask[..n].as_chunks::<4>();
+    let v_half = vdupq_n_u16(128);
+    let v_255 = vdupq_n_u16(255);
+    let v_ta = vdupq_n_u16(ta as u16);
+    let src_arr: [u16; 8] = [
+        (rb & 0xff) as u16,
+        (g & 0xff) as u16,
+        ((rb >> 16) & 0xff) as u16,
+        255,
+        (rb & 0xff) as u16,
+        (g & 0xff) as u16,
+        ((rb >> 16) & 0xff) as u16,
+        255,
+    ];
+    let v_src = unsafe { vld1q_u16(src_arr.as_ptr()) };
+    let v_alpha = vdupq_n_u32(0xff00_0000);
+    let v_op = vdupq_n_u32(op.0);
+    for (d4, m4) in dc.iter_mut().zip(mc) {
+        let mword = u32::from_ne_bytes(*m4);
+        if mword == 0 {
+            continue;
+        }
+        unsafe {
+            let ptr = d4.as_mut_ptr().cast::<u32>();
+            if ta == 255 && mword == u32::MAX {
+                vst1q_u32(ptr, v_op);
+                continue;
+            }
+            let sa0_arr: [u16; 8] = [
+                m4[0] as u16,
+                m4[0] as u16,
+                m4[0] as u16,
+                m4[0] as u16,
+                m4[1] as u16,
+                m4[1] as u16,
+                m4[1] as u16,
+                m4[1] as u16,
+            ];
+            let sa1_arr: [u16; 8] = [
+                m4[2] as u16,
+                m4[2] as u16,
+                m4[2] as u16,
+                m4[2] as u16,
+                m4[3] as u16,
+                m4[3] as u16,
+                m4[3] as u16,
+                m4[3] as u16,
+            ];
+            let mut sa0 = vld1q_u16(sa0_arr.as_ptr());
+            let mut sa1 = vld1q_u16(sa1_arr.as_ptr());
+            if ta != 255 {
+                let t0 = vaddq_u16(vmulq_u16(sa0, v_ta), v_half);
+                sa0 = vshrq_n_u16(vsraq_n_u16(t0, t0, 8), 8);
+                let t1 = vaddq_u16(vmulq_u16(sa1, v_ta), v_half);
+                sa1 = vshrq_n_u16(vsraq_n_u16(t1, t1, 8), 8);
+            }
+            let da0 = vsubq_u16(v_255, sa0);
+            let da1 = vsubq_u16(v_255, sa1);
+            let px = vld1q_u8(ptr.cast::<u8>());
+            let d0 = vmovl_u8(vget_low_u8(px));
+            let d1 = vmovl_u8(vget_high_u8(px));
+            let s0 = vaddq_u16(vaddq_u16(vmulq_u16(v_src, sa0), vmulq_u16(d0, da0)), v_half);
+            let s1 = vaddq_u16(vaddq_u16(vmulq_u16(v_src, sa1), vmulq_u16(d1, da1)), v_half);
+            let r0 = vshrn_n_u16(vsraq_n_u16(s0, s0, 8), 8);
+            let r1 = vshrn_n_u16(vsraq_n_u16(s1, s1, 8), 8);
+            let out = vorrq_u32(vreinterpretq_u32_u8(vcombine_u8(r0, r1)), v_alpha);
+            let nz0 = vtstq_u16(sa0, sa0);
+            let nz1 = vtstq_u16(sa1, sa1);
+            let wmask = vcombine_u8(vmovn_u16(nz0), vmovn_u16(nz1));
+            vst1q_u8(
+                ptr.cast::<u8>(),
+                vbslq_u8(wmask, vreinterpretq_u8_u32(out), px),
+            );
+        }
+    }
+    blit_alpha_row_scalar(dt, mt, op, rb, g, ta);
+}
+
+#[inline]
+pub(crate) fn blit_alpha_row_scalar(
     dst: &mut [PixelArgb8888],
     mask: &[u8],
     op: PixelArgb8888,
@@ -631,6 +953,28 @@ pub fn blit_alpha_row(
     for (d, &m) in dt.iter_mut().zip(mt) {
         mix(d, m);
     }
+}
+
+pub fn blit_alpha_row(
+    dst: &mut [PixelArgb8888],
+    mask: &[u8],
+    op: PixelArgb8888,
+    rb: u32,
+    g: u32,
+    ta: u32,
+) {
+    #[cfg(target_arch = "x86_64")]
+    if dst.len().min(mask.len()) >= 32 && std::is_x86_feature_detected!("avx2") {
+        unsafe { blit_alpha_row_avx2(dst, mask, op, rb, g, ta) };
+        return;
+    }
+    #[cfg(target_arch = "aarch64")]
+    if dst.len().min(mask.len()) >= 16 {
+        unsafe { blit_alpha_row_neon(dst, mask, op, rb, g, ta) };
+        return;
+    }
+    #[allow(unreachable_code)]
+    blit_alpha_row_scalar(dst, mask, op, rb, g, ta);
 }
 
 #[cfg(feature = "slint")]

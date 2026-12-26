@@ -4,7 +4,7 @@ resolver = "3"
 
 [package]
 name = "solion"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 rust-version = "1.95"
 description = "Universal Sunxi Disp2 + ION/dma-heap + DRM/KMS embedded display, SWAR/SIMD 2D, and evdev input engine for Mygo, Slint, and C/Go/Rust UIs (zero linuxfb)"
@@ -52,4 +52,9 @@ required-features = ["slint"]
 [[test]]
 name = "headless_pipeline"
 path = "tests/headless_pipeline.rs"
+required-features = ["slint"]
+
+[[test]]
+name = "slint_upgrade_contract"
+path = "tests/slint_upgrade_contract.rs"
 required-features = ["slint"]
