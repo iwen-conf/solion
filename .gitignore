@@ -1,0 +1,5 @@
+/target
+.arc/
+.ai-code-index/
+.DS_Store
+*.ppm
