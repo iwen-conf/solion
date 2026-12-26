@@ -166,28 +166,29 @@ type cRect struct {
 }
 
 type nativeSyms struct {
-	abiVersion      func() uint32
-	open            func(cfg uintptr) uintptr
-	close           func(h uintptr)
-	dimensions      func(h, outW, outH, outStride uintptr) int32
-	backendName     func(h uintptr) *byte
-	wake            func(h uintptr) int32
-	requestQuit     func(h uintptr) int32
-	pollEvents      func(h, outEvents uintptr, cap uintptr) int32
-	waitAndPoll     func(h uintptr, nextTimerNs int64, outEvents uintptr, cap uintptr) int32
-	presentRGBA     func(h, rgba uintptr, rgbaLen, stride uintptr, w, ht uint32, dmg uintptr, dmgLen uintptr, outTel uintptr) int32
-	presentBGRA     func(h, bgra uintptr, bgraLen, stride uintptr, w, ht uint32, dmg uintptr, dmgLen uintptr, outTel uintptr) int32
-	frontCopy       func(h, outARGB uintptr, capPx uintptr) int32
-	flipCount       func(h uintptr) uint64
-	writeStatsJSON  func(h, pathPtr, pathLen uintptr) int32
-	captureFrontPPM func(h, pathPtr, pathLen uintptr) int32
-	pipeCreate      func(h uintptr) uintptr
-	pipeDestroy     func(p uintptr)
-	pipePublish     func(p, dataPtr, dataLen uintptr, dedup uint8) int32
-	pipeSetActive   func(p uintptr, active uint8)
-	pipePoll        func(p, outPtr, cap uintptr) int32
-	injectTouch     func(h uintptr, phase uint8, rawX, rawY int32) int32
-	lastError       func(outBuf uintptr, cap uintptr) uintptr
+	abiVersion           func() uint32
+	open                 func(cfg uintptr) uintptr
+	close                func(h uintptr)
+	dimensions           func(h, outW, outH, outStride uintptr) int32
+	backendName          func(h uintptr) *byte
+	wake                 func(h uintptr) int32
+	requestQuit          func(h uintptr) int32
+	pollEvents           func(h, outEvents uintptr, cap uintptr) int32
+	waitAndPoll          func(h uintptr, nextTimerNs int64, outEvents uintptr, cap uintptr) int32
+	presentRGBA          func(h, rgba uintptr, rgbaLen, stride uintptr, w, ht uint32, dmg uintptr, dmgLen uintptr, outTel uintptr) int32
+	presentBGRA          func(h, bgra uintptr, bgraLen, stride uintptr, w, ht uint32, dmg uintptr, dmgLen uintptr, outTel uintptr) int32
+	frontCopy            func(h, outARGB uintptr, capPx uintptr) int32
+	flipCount            func(h uintptr) uint64
+	writeStatsJSON       func(h, pathPtr, pathLen uintptr) int32
+	captureFrontPPM      func(h, pathPtr, pathLen uintptr) int32
+	pipeCreate           func(h uintptr) uintptr
+	pipeDestroy          func(p uintptr)
+	pipePublish          func(p, dataPtr, dataLen uintptr, dedup uint8) int32
+	pipePublishDebounced func(p, dataPtr, dataLen uintptr, minIntervalMs uint32) int32
+	pipeSetActive        func(p uintptr, active uint8)
+	pipePoll             func(p, outPtr, cap uintptr) int32
+	injectTouch          func(h uintptr, phase uint8, rawX, rawY int32) int32
+	lastError            func(outBuf uintptr, cap uintptr) uintptr
 }
 
 var (
@@ -389,6 +390,9 @@ func loadNative() (*nativeSyms, error) {
 			return
 		}
 		purego.RegisterFunc(&s.pipePublish, addr)
+		if addr, err = lookup("solion_pipe_publish_debounced"); err == nil {
+			purego.RegisterFunc(&s.pipePublishDebounced, addr)
+		}
 		if addr, err = lookup("solion_pipe_set_active"); err != nil {
 			loadErr = err
 			return
@@ -1017,4 +1021,122 @@ func (e *Engine) InjectTouchTest(phase TouchPhase, x, y int32) error {
 		return errors.New(lastNativeError(e.syms))
 	}
 	return nil
+}
+
+// BytePipe wraps an optional native C-ABI triple-buffer byte pipe wired to an Engine waker.
+type BytePipe struct {
+	syms   *nativeSyms
+	handle uintptr
+}
+
+// NewBytePipe 创建绑定至引擎唤醒器的原生字节三重缓冲管道
+// 请求体
+// 无
+// 响应体
+// BytePipe 指针与错误
+func (e *Engine) NewBytePipe() (*BytePipe, error) {
+	if e.soft != nil || e.syms == nil {
+		return nil, errors.New("solion: native byte pipe requires libsolion")
+	}
+	p := e.syms.pipeCreate(e.handle)
+	if p == 0 {
+		return nil, errors.New("solion: solion_pipe_create returned nil")
+	}
+	return &BytePipe{syms: e.syms, handle: p}, nil
+}
+
+// Publish 向原生字节管道推送数据并可选去重
+// 请求体
+// data 字节切片，dedup 是否跳过重复内容
+// 响应体
+// 是否实际发布与错误
+func (p *BytePipe) Publish(data []byte, dedup bool) (bool, error) {
+	if p == nil || p.handle == 0 {
+		return false, errors.New("solion: closed byte pipe")
+	}
+	var ptr uintptr
+	if len(data) > 0 {
+		ptr = uintptr(unsafe.Pointer(&data[0]))
+	}
+	rc := p.syms.pipePublish(p.handle, ptr, uintptr(len(data)), boolU8(dedup))
+	if rc < 0 {
+		return false, errors.New(lastNativeError(p.syms))
+	}
+	return rc == 1, nil
+}
+
+// PublishDebounced 向原生字节管道执行首尾防抖发布（若旧库无此符号则回退普通发布）
+// 请求体
+// data 字节切片，minInterval 最小推送间隔
+// 响应体
+// true 表示立即发布，false 表示已暂存尾随槽位
+func (p *BytePipe) PublishDebounced(data []byte, minInterval time.Duration) (bool, error) {
+	if p == nil || p.handle == 0 {
+		return false, errors.New("solion: closed byte pipe")
+	}
+	if p.syms.pipePublishDebounced == nil {
+		return p.Publish(data, false)
+	}
+	var ptr uintptr
+	if len(data) > 0 {
+		ptr = uintptr(unsafe.Pointer(&data[0]))
+	}
+	ms := uint32(0)
+	if minInterval > 0 {
+		ms = uint32(minInterval / time.Millisecond)
+		if ms == 0 {
+			ms = 1
+		}
+	}
+	rc := p.syms.pipePublishDebounced(p.handle, ptr, uintptr(len(data)), ms)
+	if rc < 0 {
+		return false, errors.New(lastNativeError(p.syms))
+	}
+	return rc == 1, nil
+}
+
+// SetActive 控制原生字节管道的离屏唤醒门控
+// 请求体
+// active true 启用唤醒，false 抑制唤醒
+// 响应体
+// 无
+func (p *BytePipe) SetActive(active bool) {
+	if p != nil && p.handle != 0 {
+		p.syms.pipeSetActive(p.handle, boolU8(active))
+	}
+}
+
+// Poll 无阻塞读取原生字节管道最新载荷
+// 请求体
+// dst 复用的输出缓冲
+// 响应体
+// 读取到的载荷切片、是否存在更新及错误
+func (p *BytePipe) Poll(dst []byte) ([]byte, bool, error) {
+	if p == nil || p.handle == 0 {
+		return nil, false, errors.New("solion: closed byte pipe")
+	}
+	var ptr uintptr
+	if len(dst) > 0 {
+		ptr = uintptr(unsafe.Pointer(&dst[0]))
+	}
+	n := p.syms.pipePoll(p.handle, ptr, uintptr(len(dst)))
+	if n < 0 {
+		return nil, false, errors.New(lastNativeError(p.syms))
+	}
+	if n == 0 {
+		return nil, false, nil
+	}
+	return dst[:n], true, nil
+}
+
+// Close 释放原生字节管道资源
+// 请求体
+// 无
+// 响应体
+// 无
+func (p *BytePipe) Close() {
+	if p != nil && p.handle != 0 {
+		p.syms.pipeDestroy(p.handle)
+		p.handle = 0
+	}
 }

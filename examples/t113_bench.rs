@@ -358,6 +358,40 @@ fn run_bench() -> Result<(), Box<dyn std::error::Error>> {
         bms_leg_us / bms_full_us.max(0.01),
         bms_leg_us / pulse_us.max(0.01)
     );
+
+    // Smoothness benchmark 1: 100 Hz touch -> 58.6 Hz LCD beat-frequency jitter reduction.
+    let speed_px_s = 600.0f64;
+    let ideal_step = speed_px_s * 0.017_065;
+    let mut filter = solion::input::TouchMotionFilter::new();
+    let (mut raw_x, mut touch_i, mut last_raw, mut last_sm) = (100.0f32, 0u64, 100.0f64, 100.0f64);
+    let (mut raw_errs, mut sm_errs) = (Vec::new(), Vec::new());
+    filter.reset_to(100.0, 200.0, true, 1_000_000);
+    for frame in 1..=70u64 {
+        let v_us = 1_000_000 + frame * 17_065;
+        while 1_000_000 + (touch_i + 1) * 10_000 <= v_us {
+            touch_i += 1;
+            let t_us = 1_000_000 + touch_i * 10_000;
+            raw_x = (100.0 + (touch_i as f64) * 0.010 * speed_px_s) as f32;
+            filter.update(raw_x, 200.0, true, t_us);
+        }
+        let (px, _) = filter
+            .predict_at(v_us, true, (1023.0, 599.0))
+            .unwrap_or_else(|| filter.filtered_pos());
+        if frame >= 20 {
+            raw_errs.push(((raw_x as f64 - last_raw) - ideal_step).abs());
+            sm_errs.push(((px as f64 - last_sm) - ideal_step).abs());
+        }
+        last_raw = raw_x as f64;
+        last_sm = px as f64;
+    }
+    raw_errs.sort_by(f64::total_cmp);
+    sm_errs.sort_by(f64::total_cmp);
+    let raw_p95 = raw_errs[((raw_errs.len() - 1) * 95) / 100];
+    let sm_p95 = sm_errs[((sm_errs.len() - 1) * 95) / 100];
+    println!(
+        "[ARC_CODE_METRIC] touch_motion_jitter_58_6hz raw_p95_px={raw_p95:.3} solion_1euro_p95_px={sm_p95:.3} jitter_reduction={:.1}x",
+        raw_p95 / sm_p95.max(0.001)
+    );
     Ok(())
 }
 

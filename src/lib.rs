@@ -31,7 +31,7 @@ pub use disp2::{
 };
 pub use input::{
     InputConfig, InputEvent, InputManager, KeyCode, PointerButton, PointerSource, RawInputEvent,
-    TouchCalibration, pointer_held,
+    TouchCalibration, TouchMotionFilter, pointer_held,
 };
 pub use linux_backends::{DrmDumbDisplay, FbFormat, LinuxFbFallbackDisplay};
 pub use pipeline::{
@@ -43,7 +43,7 @@ pub use pixel::{
     blit_alpha_row, div255, rgba_word_to_argb, swar_blend_premultiplied, swar_mix,
 };
 pub use platform::{SolionConfig, SolionRunner, SolionWaker};
-pub use scheduler::{FramePacer, wait_fds};
+pub use scheduler::{FramePacer, VsyncHysteresis, wait_fds};
 pub use window::{
     FrameComposer, FrameTelemetry, LatencyStats, PresentMode, TelemetrySnapshot, last_telemetry,
 };

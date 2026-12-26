@@ -91,6 +91,7 @@ int32_t solion_capture_front_ppm(const SolionHandle *h, const uint8_t *path_utf8
 SolionBytePipe *solion_pipe_create(const SolionHandle *h);
 void solion_pipe_destroy(SolionBytePipe *pipe);
 int32_t solion_pipe_publish(SolionBytePipe *pipe, const uint8_t *data, size_t len, uint8_t dedup);
+int32_t solion_pipe_publish_debounced(SolionBytePipe *pipe, const uint8_t *data, size_t len, uint32_t min_interval_ms);
 void solion_pipe_set_active(SolionBytePipe *pipe, uint8_t active);
 int32_t solion_pipe_poll(SolionBytePipe *pipe, uint8_t *out_buf, size_t cap);
 int32_t solion_inject_touch_test(SolionHandle *h, uint8_t phase, int32_t raw_x, int32_t raw_y);
@@ -174,7 +175,53 @@ pub struct SolionHandle {
     events_scratch: Vec<InputEvent>,
     damage_scratch: Vec<Rect>,
     virtual_touch: Option<usize>,
+    pending_test_touches: Mutex<Vec<(u8, i32, i32)>>,
     backend_cstr: CString,
+}
+
+impl SolionHandle {
+    fn drain_test_touches(&mut self) -> bool {
+        let queued = match self.pending_test_touches.lock() {
+            Ok(mut q) if !q.is_empty() => std::mem::take(&mut *q),
+            _ => return false,
+        };
+        let w = self.runner.width().saturating_sub(1) as i32;
+        let h_max = self.runner.height().saturating_sub(1) as i32;
+        let idx = *self
+            .virtual_touch
+            .get_or_insert_with(|| self.runner.input.add_virtual_touch(0, w, 0, h_max));
+        let send = |mgr: &mut crate::input::InputManager, ev_type: u16, code: u16, value: i32| {
+            mgr.inject_raw(
+                idx,
+                RawInputEvent {
+                    ev_type,
+                    code,
+                    value,
+                    ..Default::default()
+                },
+            );
+        };
+        for (phase, raw_x, raw_y) in queued {
+            send(&mut self.runner.input, 3, 0x2f, 0); // ABS_MT_SLOT = 0
+            match phase {
+                1 => {
+                    send(&mut self.runner.input, 3, 0x39, 1); // ABS_MT_TRACKING_ID = 1
+                    send(&mut self.runner.input, 3, 0x35, raw_x);
+                    send(&mut self.runner.input, 3, 0x36, raw_y);
+                }
+                2 => {
+                    send(&mut self.runner.input, 3, 0x35, raw_x);
+                    send(&mut self.runner.input, 3, 0x36, raw_y);
+                }
+                3 => {
+                    send(&mut self.runner.input, 3, 0x39, -1); // lift
+                }
+                _ => continue,
+            }
+            send(&mut self.runner.input, 0, 0, 0); // SYN_REPORT
+        }
+        true
+    }
 }
 
 /// Independent thread-safe byte triple-buffer pipe wired to a [`SolionHandle`]'s coalescing waker.
@@ -369,6 +416,7 @@ pub unsafe extern "C" fn solion_open(cfg: *const SolionCConfig) -> *mut SolionHa
             events_scratch: Vec::with_capacity(32),
             damage_scratch: Vec::with_capacity(8),
             virtual_touch: None,
+            pending_test_touches: Mutex::new(Vec::new()),
             backend_cstr,
         })))
     }));
@@ -488,6 +536,7 @@ pub unsafe extern "C" fn solion_poll_events(
             return -1;
         }
         let handle = unsafe { &mut *h };
+        handle.drain_test_touches();
         handle.runner.poll_events(&mut handle.events_scratch);
         unsafe { copy_events_out(&handle.events_scratch, out_events, cap) }
     }));
@@ -518,6 +567,11 @@ pub unsafe extern "C" fn solion_wait_and_poll(
         let _keep = handle
             .runner
             .wait_and_poll(timeout, &mut handle.events_scratch);
+        if handle.drain_test_touches() {
+            let mut extra = Vec::with_capacity(16);
+            handle.runner.poll_events(&mut extra);
+            handle.events_scratch.append(&mut extra);
+        }
         unsafe { copy_events_out(&handle.events_scratch, out_events, cap) }
     }));
     res.unwrap_or_else(|_| {
@@ -817,6 +871,40 @@ pub unsafe extern "C" fn solion_pipe_publish(
     res.unwrap_or(-1)
 }
 
+/// Publishes bytes into `pipe` with leading + trailing debounce (`min_interval_ms`).
+/// Returns `1` if published immediately, `0` if deferred into the trailing slot, or `-1` on error.
+///
+/// # Safety
+/// `pipe` must be valid; if `len > 0`, `data` must point to `len` readable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn solion_pipe_publish_debounced(
+    pipe: *mut SolionBytePipe,
+    data: *const u8,
+    len: usize,
+    min_interval_ms: u32,
+) -> i32 {
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        if pipe.is_null() || (len > 0 && data.is_null()) {
+            set_last_error("null pipe or data pointer");
+            return -1;
+        }
+        let payload = if len == 0 {
+            Vec::new()
+        } else {
+            unsafe { core::slice::from_raw_parts(data, len) }.to_vec()
+        };
+        let Ok(mut tx) = (unsafe { (*pipe).tx.lock() }) else {
+            set_last_error("pipe writer mutex poisoned");
+            return -1;
+        };
+        i32::from(tx.publish_throttled(
+            payload,
+            std::time::Duration::from_millis(u64::from(min_interval_ms)),
+        ))
+    }));
+    res.unwrap_or(-1)
+}
+
 /// Enables or suppresses UI wakeups for `pipe` (e.g. off-screen page gating).
 ///
 /// # Safety
@@ -847,6 +935,9 @@ pub unsafe extern "C" fn solion_pipe_poll(
             set_last_error("null pipe");
             return -1;
         }
+        if let Ok(mut tx) = unsafe { (*pipe).tx.lock() } {
+            let _ = tx.flush_throttled();
+        }
         let Ok(mut rx) = (unsafe { (*pipe).rx.lock() }) else {
             set_last_error("pipe reader mutex poisoned");
             return -1;
@@ -867,6 +958,7 @@ pub unsafe extern "C" fn solion_pipe_poll(
 }
 
 /// Injects a synthetic multi-touch event (`phase`: `1=down, 2=move, 3=up`) through the real `evdev` parser.
+/// Thread-safe: enqueues into a mutex-protected buffer and wakes the event-loop thread via `eventfd`.
 ///
 /// # Safety
 /// `h` must be a valid [`SolionHandle`].
@@ -882,43 +974,17 @@ pub unsafe extern "C" fn solion_inject_touch_test(
             set_last_error("null handle");
             return -1;
         }
-        let handle = unsafe { &mut *h };
-        let w = handle.runner.width().saturating_sub(1) as i32;
-        let h_max = handle.runner.height().saturating_sub(1) as i32;
-        let idx = *handle
-            .virtual_touch
-            .get_or_insert_with(|| handle.runner.input.add_virtual_touch(0, w, 0, h_max));
-        let send = |mgr: &mut crate::input::InputManager, ev_type: u16, code: u16, value: i32| {
-            mgr.inject_raw(
-                idx,
-                RawInputEvent {
-                    ev_type,
-                    code,
-                    value,
-                    ..Default::default()
-                },
-            );
-        };
-        send(&mut handle.runner.input, 3, 0x2f, 0); // ABS_MT_SLOT = 0
-        match phase {
-            1 => {
-                send(&mut handle.runner.input, 3, 0x39, 1); // ABS_MT_TRACKING_ID = 1
-                send(&mut handle.runner.input, 3, 0x35, raw_x);
-                send(&mut handle.runner.input, 3, 0x36, raw_y);
-            }
-            2 => {
-                send(&mut handle.runner.input, 3, 0x35, raw_x);
-                send(&mut handle.runner.input, 3, 0x36, raw_y);
-            }
-            3 => {
-                send(&mut handle.runner.input, 3, 0x39, -1); // lift
-            }
-            _ => {
-                set_last_error("invalid touch phase (want 1=down, 2=move, 3=up)");
-                return -1;
-            }
+        if !matches!(phase, 1..=3) {
+            set_last_error("invalid touch phase (want 1=down, 2=move, 3=up)");
+            return -1;
         }
-        send(&mut handle.runner.input, 0, 0, 0); // SYN_REPORT
+        let handle = unsafe { &*h };
+        let Ok(mut q) = handle.pending_test_touches.lock() else {
+            set_last_error("touch queue mutex poisoned");
+            return -1;
+        };
+        q.push((phase, raw_x, raw_y));
+        drop(q);
         let _ = handle.runner.waker().wake();
         0
     }));
@@ -946,4 +1012,45 @@ pub unsafe extern "C" fn solion_last_error(out_buf: *mut u8, cap: usize) -> usiz
         }
         n
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capi_byte_pipe_publish_debounced_leading_and_trailing() {
+        let pipe = unsafe { solion_pipe_create(ptr::null()) };
+        assert!(!pipe.is_null());
+        let p1 = b"first";
+        let p2 = b"mid";
+        let p3 = b"final";
+        assert_eq!(
+            unsafe { solion_pipe_publish_debounced(pipe, p1.as_ptr(), p1.len(), 30) },
+            1
+        );
+        assert_eq!(
+            unsafe { solion_pipe_publish_debounced(pipe, p2.as_ptr(), p2.len(), 30) },
+            0
+        );
+        assert_eq!(
+            unsafe { solion_pipe_publish_debounced(pipe, p3.as_ptr(), p3.len(), 30) },
+            0
+        );
+        let mut buf = [0u8; 32];
+        let n1 = unsafe { solion_pipe_poll(pipe, buf.as_mut_ptr(), buf.len()) };
+        assert_eq!(n1, p1.len() as i32);
+        assert_eq!(&buf[..n1 as usize], p1);
+        // Inside 30ms window nothing new is promoted yet.
+        assert_eq!(
+            unsafe { solion_pipe_poll(pipe, buf.as_mut_ptr(), buf.len()) },
+            0
+        );
+        std::thread::sleep(std::time::Duration::from_millis(38));
+        // Trailing settled value promotes automatically on poll.
+        let n2 = unsafe { solion_pipe_poll(pipe, buf.as_mut_ptr(), buf.len()) };
+        assert_eq!(n2, p3.len() as i32);
+        assert_eq!(&buf[..n2 as usize], p3);
+        unsafe { solion_pipe_destroy(pipe) };
+    }
 }

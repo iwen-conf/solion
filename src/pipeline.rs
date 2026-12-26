@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 const NEW_FLAG: u8 = 0x04;
 const IDX_MASK: u8 = 0x03;
@@ -99,6 +100,9 @@ pub struct PipeWriter<T> {
     shared: Arc<TripleShared<T>>,
     write_idx: usize,
     last_eq: Option<T>,
+    last_pub_at: Option<Instant>,
+    throttle_interval: Duration,
+    deferred: Option<T>,
 }
 
 /// Single-consumer wait-free side of a 3-slot triple-buffer [`data_pipe`].
@@ -142,6 +146,9 @@ pub fn data_pipe<T: Clone + Send + 'static>(
             shared: shared.clone(),
             write_idx: 0,
             last_eq: None,
+            last_pub_at: None,
+            throttle_interval: Duration::ZERO,
+            deferred: None,
         },
         PipeReader {
             shared,
@@ -154,6 +161,8 @@ impl<T: Send + 'static> PipeWriter<T> {
     /// Publishes `value` immediately without blocking the writer or reader.
     pub fn publish(&mut self, value: T) -> u64 {
         self.last_eq = None;
+        self.deferred = None;
+        self.last_pub_at = Some(Instant::now());
         self.publish_inner(value)
     }
 
@@ -166,8 +175,79 @@ impl<T: Send + 'static> PipeWriter<T> {
             return false;
         }
         self.last_eq = Some(value.clone());
+        self.deferred = None;
+        self.last_pub_at = Some(Instant::now());
         let _ = self.publish_inner(value);
         true
+    }
+
+    /// Baseline-anchored deadband/hysteresis publish: skips micro-noise while retaining the
+    /// baseline so slow monotonic drift eventually crosses the threshold and wakes the UI.
+    pub fn publish_with_deadband<F>(&mut self, value: T, mut significant: F) -> bool
+    where
+        T: Clone,
+        F: FnMut(&T, &T) -> bool,
+    {
+        if self
+            .last_eq
+            .as_ref()
+            .is_some_and(|baseline| !significant(baseline, &value))
+        {
+            return false;
+        }
+        self.last_eq = Some(value.clone());
+        self.deferred = None;
+        self.last_pub_at = Some(Instant::now());
+        let _ = self.publish_inner(value);
+        true
+    }
+
+    /// Leading + trailing throttle/debounce: publishes immediately if `min_interval` has elapsed,
+    /// otherwise stashes only the latest value in `deferred` (`0` wakeups during bursts).
+    pub fn publish_throttled(&mut self, value: T, min_interval: Duration) -> bool {
+        let now = Instant::now();
+        self.throttle_interval = min_interval;
+        if min_interval.is_zero()
+            || self
+                .last_pub_at
+                .is_none_or(|t| now.saturating_duration_since(t) >= min_interval)
+        {
+            self.deferred = None;
+            self.last_pub_at = Some(now);
+            self.last_eq = None;
+            let _ = self.publish_inner(value);
+            true
+        } else {
+            self.deferred = Some(value);
+            false
+        }
+    }
+
+    /// Promotes a deferred trailing value once `throttle_interval` has elapsed.
+    pub fn flush_throttled(&mut self) -> bool {
+        if self.deferred.is_some()
+            && self
+                .last_pub_at
+                .is_none_or(|t| t.elapsed() >= self.throttle_interval)
+            && let Some(val) = self.deferred.take()
+        {
+            self.last_pub_at = Some(Instant::now());
+            self.last_eq = None;
+            let _ = self.publish_inner(val);
+            return true;
+        }
+        false
+    }
+
+    /// Unconditionally flushes any deferred trailing value immediately.
+    pub fn flush_throttled_now(&mut self) -> bool {
+        if let Some(val) = self.deferred.take() {
+            self.last_pub_at = Some(Instant::now());
+            self.last_eq = None;
+            let _ = self.publish_inner(val);
+            return true;
+        }
+        false
     }
 
     /// Updates the pipe's active state (`false` suppresses UI wakeups for hidden pages).
@@ -269,7 +349,7 @@ struct ReqShared<Req> {
 }
 
 struct ReqSlotState<Req> {
-    pending: Option<(u64, Req)>,
+    pending: Option<(u64, Req, Instant)>,
     async_waker: Option<Waker>,
 }
 
@@ -291,12 +371,13 @@ impl<Req> FetcherClient<Req> {
     pub fn request(&self, req: Req) -> u64 {
         let id = self.shared.next_id.fetch_add(1, Ordering::Relaxed) + 1;
         self.shared.latest_id.store(id, Ordering::Release);
+        let now = Instant::now();
         let waker = match self.shared.slot.lock() {
             Ok(mut g) => {
                 if g.pending.is_some() {
                     self.shared.superseded.fetch_add(1, Ordering::Relaxed);
                 }
-                g.pending = Some((id, req));
+                g.pending = Some((id, req, now));
                 g.async_waker.take()
             }
             Err(_) => None,
@@ -341,10 +422,30 @@ pub struct AsyncWorkerRx<Req, Resp> {
 impl<Req, Resp: Clone + Send + 'static> AsyncWorkerRx<Req, Resp> {
     /// Blocks until the next latest request arrives, or returns `None` when closed.
     pub fn recv_blocking(&mut self) -> Option<(u64, Req)> {
+        self.recv_blocking_debounced(Duration::ZERO)
+    }
+
+    /// Blocks until the latest request has remained un-superseded for `debounce` quiet time.
+    /// Returns `None` when the channel is closed with no pending request.
+    pub fn recv_blocking_debounced(&mut self, debounce: Duration) -> Option<(u64, Req)> {
         let mut g = self.shared.slot.lock().ok()?;
         loop {
-            if let Some(item) = g.pending.take() {
-                return Some(item);
+            if let Some((_, _, submitted_at)) = g.pending.as_ref() {
+                if debounce.is_zero() {
+                    return g.pending.take().map(|(id, req, _)| (id, req));
+                }
+                let due = *submitted_at + debounce;
+                let now = Instant::now();
+                if now >= due || self.shared.closed.load(Ordering::Acquire) {
+                    return g.pending.take().map(|(id, req, _)| (id, req));
+                }
+                let (ng, _) = self
+                    .shared
+                    .cv
+                    .wait_timeout(g, due.saturating_duration_since(now))
+                    .ok()?;
+                g = ng;
+                continue;
             }
             if self.shared.closed.load(Ordering::Acquire) {
                 return None;
@@ -386,8 +487,8 @@ impl<Req> Future for NextRequestFuture<'_, Req> {
         let Ok(mut g) = self.shared.slot.lock() else {
             return Poll::Ready(None);
         };
-        if let Some(item) = g.pending.take() {
-            return Poll::Ready(Some(item));
+        if let Some((id, req, _)) = g.pending.take() {
+            return Poll::Ready(Some((id, req)));
         }
         if self.shared.closed.load(Ordering::Acquire) {
             return Poll::Ready(None);
@@ -443,6 +544,21 @@ impl<Req: Send + 'static> AsyncFetcher<Req> {
     pub fn spawn<Resp, F>(
         name: &str,
         waker: Option<CoalescingWaker>,
+        handler: F,
+    ) -> Result<(Self, PipeReader<AsyncResult<Resp>>), std::io::Error>
+    where
+        Resp: Clone + Send + 'static,
+        F: FnMut(Req) -> Resp + Send + 'static,
+    {
+        Self::spawn_debounced(name, Duration::ZERO, waker, handler)
+    }
+
+    /// Spawns a background worker thread that waits for a `debounce` quiet window after rapid
+    /// request bursts before executing `handler` on the final settled request.
+    pub fn spawn_debounced<Resp, F>(
+        name: &str,
+        debounce: Duration,
+        waker: Option<CoalescingWaker>,
         mut handler: F,
     ) -> Result<(Self, PipeReader<AsyncResult<Resp>>), std::io::Error>
     where
@@ -453,7 +569,7 @@ impl<Req: Send + 'static> AsyncFetcher<Req> {
         let join = std::thread::Builder::new()
             .name(name.to_string())
             .spawn(move || {
-                while let Some((id, req)) = rx.recv_blocking() {
+                while let Some((id, req)) = rx.recv_blocking_debounced(debounce) {
                     let resp = handler(req);
                     let _ = rx.respond(id, resp);
                 }
@@ -492,10 +608,16 @@ impl<Req> Drop for AsyncFetcher<Req> {
     }
 }
 
-/// UI-thread coordinator that polls all bound [`PipeReader`] instances on each wakeup.
+struct HubBinding {
+    poll_fn: Box<dyn FnMut(Instant) -> (bool, Option<Instant>)>,
+}
+
+/// UI-thread coordinator that polls all bound [`PipeReader`] instances on each wakeup,
+/// supporting zero-thread `ppoll`-driven leading + trailing debounce windows.
 pub struct DataHub {
     waker: CoalescingWaker,
-    bindings: Vec<Box<dyn FnMut() -> bool>>,
+    bindings: Vec<HubBinding>,
+    next_deadline: Option<Instant>,
 }
 
 impl DataHub {
@@ -503,6 +625,7 @@ impl DataHub {
         Self {
             waker,
             bindings: Vec::new(),
+            next_deadline: None,
         }
     }
 
@@ -535,26 +658,83 @@ impl DataHub {
         T: Send + 'static,
         F: FnMut(&T) + 'static,
     {
-        self.bindings.push(Box::new(move || {
-            if let Some(val) = reader.poll() {
-                on_update(val);
-                true
-            } else {
-                false
-            }
-        }));
+        self.bindings.push(HubBinding {
+            poll_fn: Box::new(move |_| {
+                if let Some(val) = reader.poll() {
+                    on_update(val);
+                    (true, None)
+                } else {
+                    (false, None)
+                }
+            }),
+        });
+    }
+
+    /// Registers a leading+trailing debounced pipe reader driven by `ppoll` deadlines (`0` extra threads).
+    pub fn bind_pipe_debounced<T, F>(
+        &mut self,
+        mut reader: PipeReader<T>,
+        min_interval: Duration,
+        mut on_update: F,
+    ) where
+        T: Send + 'static,
+        F: FnMut(&T) + 'static,
+    {
+        let mut next_allowed: Option<Instant> = None;
+        let mut trailing_pending = false;
+        self.bindings.push(HubBinding {
+            poll_fn: Box::new(move |now| {
+                if reader.poll().is_some() {
+                    if min_interval.is_zero() || next_allowed.is_none_or(|dl| now >= dl) {
+                        on_update(reader.current());
+                        next_allowed = (!min_interval.is_zero()).then_some(now + min_interval);
+                        trailing_pending = false;
+                        (true, None)
+                    } else {
+                        trailing_pending = true;
+                        (false, next_allowed)
+                    }
+                } else if trailing_pending && next_allowed.is_some_and(|dl| now >= dl) {
+                    on_update(reader.current());
+                    trailing_pending = false;
+                    next_allowed = (!min_interval.is_zero()).then_some(now + min_interval);
+                    (true, None)
+                } else if trailing_pending {
+                    (false, next_allowed)
+                } else {
+                    (false, None)
+                }
+            }),
+        });
     }
 
     /// Clears the coalesced wakeup edge and drains every bound pipe, returning `true` if any changed.
     pub fn drain_all(&mut self) -> bool {
+        self.drain_all_at(Instant::now())
+    }
+
+    /// Same as [`Self::drain_all`] using an explicit monotonic timestamp (helpful for deterministic tests).
+    pub fn drain_all_at(&mut self, now: Instant) -> bool {
         self.waker.mark_drained();
         let mut dirty = false;
+        let mut earliest: Option<Instant> = None;
         for b in &mut self.bindings {
-            if b() {
+            let (changed, dl) = (b.poll_fn)(now);
+            if changed {
                 dirty = true;
             }
+            if let Some(d) = dl {
+                earliest = Some(earliest.map_or(d, |e| e.min(d)));
+            }
         }
+        self.next_deadline = earliest;
         dirty
+    }
+
+    /// Returns the shortest duration until a trailing debounced pipe flush; `None` when idle.
+    pub fn next_deadline_offset(&self, now: Instant) -> Option<Duration> {
+        self.next_deadline
+            .map(|dl| dl.saturating_duration_since(now))
     }
 
     pub fn len(&self) -> usize {
@@ -678,5 +858,104 @@ mod tests {
                 payload: Some(200),
             })
         );
+    }
+
+    #[test]
+    fn deadband_anchors_baseline_and_triggers_on_cumulative_drift() {
+        let waker = CoalescingWaker::detached();
+        let (mut tx, mut rx) = data_pipe(52.000f32, Some(waker.clone()));
+        assert!(tx.publish_with_deadband(52.000, |a, b| (a - b).abs() >= 0.010));
+        waker.mark_drained();
+        assert_eq!(rx.poll().copied(), Some(52.000));
+        // ADC micro-flicker +/- 0.003 V emits zero wakeups.
+        assert!(!tx.publish_with_deadband(52.003, |a, b| (a - b).abs() >= 0.010));
+        assert!(!tx.publish_with_deadband(51.997, |a, b| (a - b).abs() >= 0.010));
+        // Slow monotonic drift crosses 0.010 V relative to anchored 52.000 baseline.
+        assert!(!tx.publish_with_deadband(52.006, |a, b| (a - b).abs() >= 0.010));
+        assert!(tx.publish_with_deadband(52.011, |a, b| (a - b).abs() >= 0.010));
+        assert_eq!(rx.poll().copied(), Some(52.011));
+        assert_eq!(waker.wake_count(), 2);
+    }
+
+    #[test]
+    fn datahub_debounced_pipe_delivers_leading_and_trailing_only() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let mut hub = DataHub::new(CoalescingWaker::detached());
+        let (mut tx, rx) = hub.create_pipe(0u32);
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let seen_c = seen.clone();
+        hub.bind_pipe_debounced(rx, Duration::from_millis(50), move |v| {
+            seen_c.borrow_mut().push(*v);
+        });
+
+        let t0 = Instant::now();
+        tx.publish(1);
+        assert!(hub.drain_all_at(t0));
+        assert_eq!(*seen.borrow(), vec![1]);
+        assert_eq!(hub.next_deadline_offset(t0), None);
+
+        // 50 rapid updates inside 50ms window produce zero intermediate callbacks.
+        for i in 2..=51 {
+            tx.publish(i);
+            assert!(!hub.drain_all_at(t0 + Duration::from_millis(10)));
+        }
+        assert_eq!(*seen.borrow(), vec![1]);
+        assert!(
+            hub.next_deadline_offset(t0 + Duration::from_millis(10))
+                .is_some()
+        );
+
+        // At +50ms the final trailing value (51) flushes once and clears the deadline.
+        assert!(hub.drain_all_at(t0 + Duration::from_millis(50)));
+        assert_eq!(*seen.borrow(), vec![1, 51]);
+        assert_eq!(
+            hub.next_deadline_offset(t0 + Duration::from_millis(50)),
+            None
+        );
+    }
+
+    #[test]
+    fn async_fetcher_debounced_collapses_burst_into_single_settled_call() {
+        use std::sync::atomic::AtomicUsize;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_c = calls.clone();
+        let (mut fetcher, mut rx) = AsyncFetcher::spawn_debounced(
+            "solion-test-debounced",
+            Duration::from_millis(30),
+            None,
+            move |q: u32| {
+                calls_c.fetch_add(1, Ordering::Relaxed);
+                q * 100
+            },
+        )
+        .expect("spawn_debounced");
+
+        let mut last_id = 0;
+        for q in 1..=10u32 {
+            last_id = fetcher.request(q);
+            std::thread::sleep(Duration::from_millis(3));
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut got = None;
+        while Instant::now() < deadline {
+            if let Some(res) = rx.poll() {
+                got = Some(res.clone());
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(
+            got,
+            Some(AsyncResult {
+                request_id: last_id,
+                payload: Some(1000),
+            })
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        fetcher.shutdown();
     }
 }

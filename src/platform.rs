@@ -12,10 +12,10 @@ use crate::disp2::{
     Disp2Config, DisplayBackend, DisplaySurface, HeadlessDisplay, VsyncMode, open_display,
 };
 use crate::error::Error;
-use crate::input::{InputConfig, InputEvent, InputManager};
+use crate::input::{InputConfig, InputEvent, InputManager, pointer_held};
 use crate::pipeline::{CoalescingWaker, DataHub};
 use crate::pixel::Rotation;
-use crate::scheduler::{FramePacer, wait_fds};
+use crate::scheduler::{FramePacer, VsyncHysteresis, wait_fds};
 use crate::window::{FrameComposer, FrameTelemetry, PresentMode};
 
 fn elapsed_ns(c: &Instant) -> u64 {
@@ -89,14 +89,26 @@ impl SolionWaker {
     }
 }
 
+fn min_deadline(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        (x, y) => x.or(y),
+    }
+}
+
+fn dur_to_deadline_ns(now_ns: u64, d: Option<std::time::Duration>) -> Option<u64> {
+    d.map(|dur| now_ns.saturating_add(dur.as_nanos().min(u64::MAX as u128) as u64))
+}
+
 /// Framework-agnostic runtime combining [`FrameComposer`], [`InputManager`], [`FramePacer`],
-/// [`DataHub`], demand-gated hardware VSync, and zero-polling `eventfd` + `ppoll` waiting.
+/// [`VsyncHysteresis`], [`DataHub`], demand-gated hardware VSync, and zero-polling `eventfd` + `ppoll` waiting.
 pub struct SolionRunner {
     pub composer: FrameComposer,
     pub input: InputManager,
     pub pacer: FramePacer,
     pub data_hub: DataHub,
     pub show_cursor: bool,
+    vsync_hyst: VsyncHysteresis,
     event_fd: RawFd,
     quit: Arc<AtomicBool>,
     waker: SolionWaker,
@@ -137,6 +149,7 @@ impl SolionRunner {
             pacer: FramePacer::with_fps(cfg.target_fps),
             data_hub: DataHub::new(coalescer.clone()),
             show_cursor: cfg.show_cursor,
+            vsync_hyst: VsyncHysteresis::new(),
             event_fd,
             quit,
             waker,
@@ -187,8 +200,20 @@ impl SolionRunner {
                 revents: 0,
             });
         }
+        let now_inst = Instant::now();
         let now = elapsed_ns(&self.clock);
-        let timer_dl = timeout_ns.map(|d| now.saturating_add(d));
+        let vsync_on = self.vsync_hyst.update(now, false, pointer_held());
+        self.composer.surface_mut().set_vsync_active(vsync_on);
+        let mut timer_dl = timeout_ns.map(|d| now.saturating_add(d));
+        timer_dl = min_deadline(
+            timer_dl,
+            dur_to_deadline_ns(now, self.input.next_deadline_offset(now_inst)),
+        );
+        timer_dl = min_deadline(
+            timer_dl,
+            dur_to_deadline_ns(now, self.data_hub.next_deadline_offset(now_inst)),
+        );
+        timer_dl = min_deadline(timer_dl, self.vsync_hyst.poll_deadline_ns());
         let wait_ns = self.pacer.poll_timeout_ns(now, timer_dl);
         let rc = wait_fds(&mut self.poll_fds, wait_ns);
         if rc > 0 {
@@ -206,9 +231,11 @@ impl SolionRunner {
                 && let Some(p) = self.poll_fds.iter().find(|p| p.fd == vfd)
                 && p.revents & libc::POLLIN != 0
             {
-                let measured = self.composer.surface_mut().handle_vsync_readable();
-                self.pacer
-                    .on_vsync_signal(elapsed_ns(&self.clock), measured);
+                let (saw_edge, measured) = self.composer.surface_mut().poll_vsync_edge();
+                if saw_edge {
+                    self.pacer
+                        .on_vsync_signal(elapsed_ns(&self.clock), measured);
+                }
             }
         }
         let _ = self.data_hub.drain_all();
@@ -226,8 +253,16 @@ impl SolionRunner {
         damage: Option<&[Rect]>,
     ) -> Result<FrameTelemetry, Error> {
         let cur = self.cursor_position();
-        self.composer
-            .present_rgba(rgba, byte_stride, width, height, damage, cur)
+        let tel = self
+            .composer
+            .present_rgba(rgba, byte_stride, width, height, damage, cur)?;
+        if tel.presented {
+            let on = self
+                .vsync_hyst
+                .update(elapsed_ns(&self.clock), true, pointer_held());
+            self.composer.surface_mut().set_vsync_active(on);
+        }
+        Ok(tel)
     }
 
     pub fn present_bgra(
@@ -239,8 +274,16 @@ impl SolionRunner {
         damage: Option<&[Rect]>,
     ) -> Result<FrameTelemetry, Error> {
         let cur = self.cursor_position();
-        self.composer
-            .present_bgra(bgra, byte_stride, width, height, damage, cur)
+        let tel = self
+            .composer
+            .present_bgra(bgra, byte_stride, width, height, damage, cur)?;
+        if tel.presented {
+            let on = self
+                .vsync_hyst
+                .update(elapsed_ns(&self.clock), true, pointer_held());
+            self.composer.surface_mut().set_vsync_active(on);
+        }
+        Ok(tel)
     }
 }
 
@@ -378,6 +421,11 @@ mod slint_platform {
         setter!(with_touch_swap_xy, input_config.swap_xy: bool);
         setter!(with_input_whitelist, input_config.whitelist: Vec<String>);
         setter!(with_input_blacklist, input_config.blacklist: Vec<String>);
+        setter!(with_touch_tap_debounce_ms, input_config.touch_tap_debounce_ms: u32);
+        setter!(with_touch_bounce_px, input_config.touch_bounce_px: i32);
+        setter!(with_touch_jitter_px, input_config.touch_jitter_px: i32);
+        setter!(with_key_debounce_ms, input_config.key_debounce_ms: u32);
+        setter!(with_hotplug_debounce_ms, input_config.hotplug_debounce_ms: u32);
         setter!(with_show_cursor, show_cursor: bool);
         setter!(with_target_fps, target_fps: u32);
         setter!(with_stats_path, stats_path: Option<PathBuf>);
@@ -449,6 +497,19 @@ mod slint_platform {
             F: FnMut(&T) + 'static,
         {
             self.hub.borrow_mut().bind_pipe(reader, on_update);
+        }
+        pub fn bind_pipe_debounced<T, F>(
+            &self,
+            reader: PipeReader<T>,
+            min_interval: std::time::Duration,
+            on_update: F,
+        ) where
+            T: Send + 'static,
+            F: FnMut(&T) + 'static,
+        {
+            self.hub
+                .borrow_mut()
+                .bind_pipe_debounced(reader, min_interval, on_update);
         }
         pub fn create_async_channel<Req: Send + 'static, Resp: Clone + Send + 'static>(
             &self,
@@ -644,9 +705,10 @@ mod slint_platform {
             let inp = inp_g
                 .as_mut()
                 .ok_or_else(|| PlatformError::Other("no input".into()))?;
-            let (clk, mut pacer, mut cur_pos) = (
+            let (clk, mut pacer, mut vsync_hyst, mut cur_pos) = (
                 Instant::now(),
                 FramePacer::with_fps(self.b.target_fps),
+                VsyncHysteresis::new(),
                 None,
             );
             let (mut fds, mut evs) = (Vec::with_capacity(10), Vec::with_capacity(32));
@@ -669,20 +731,37 @@ mod slint_platform {
                     cur_pos = next_cur;
                     a.needs_redraw.set(true);
                 }
-                let active_motion =
-                    a.needs_redraw.get() || a.window.has_active_animations() || pointer_held();
+                let now_ns = elapsed_ns(&clk);
+                let continuous = a.window.has_active_animations() || pointer_held();
+                if pointer_held()
+                    && (a.needs_redraw.get() || a.window.has_active_animations())
+                    && let Some(pred) = inp.sample_predicted_touch_move(None)
+                {
+                    a.window.dispatch_event(pred.into_slint());
+                }
+                let vsync_on = vsync_hyst.update(now_ns, a.needs_redraw.get(), continuous);
                 a.composer
                     .borrow_mut()
                     .surface_mut()
-                    .set_vsync_active(active_motion);
+                    .set_vsync_active(vsync_on);
                 pacer.mark_pending(a.needs_redraw.get() || a.window.has_active_animations());
                 self.step_render(&a, inp, cur_pos.is_some(), &clk, &mut pacer);
                 if self.quit.load(Ordering::Relaxed) {
                     break;
                 }
+                let now_inst = Instant::now();
                 let now = elapsed_ns(&clk);
-                let t_ns = i_slint_core::platform::duration_until_next_timer_update()
+                let mut t_ns = i_slint_core::platform::duration_until_next_timer_update()
                     .map(|d| now.saturating_add(d.as_nanos().min(u64::MAX as u128) as u64));
+                t_ns = min_deadline(
+                    t_ns,
+                    dur_to_deadline_ns(now, inp.next_deadline_offset(now_inst)),
+                );
+                t_ns = min_deadline(
+                    t_ns,
+                    dur_to_deadline_ns(now, self.hub.borrow().next_deadline_offset(now_inst)),
+                );
+                t_ns = min_deadline(t_ns, vsync_hyst.poll_deadline_ns());
                 inp.fill_poll_fds(&mut fds, self.event_fd);
                 let vsync_fd = a.composer.borrow().surface().vsync_fd();
                 if let Some(vfd) = vsync_fd {
@@ -709,12 +788,11 @@ mod slint_platform {
                         && let Some(p) = fds.iter().find(|p| p.fd == vfd)
                         && p.revents & libc::POLLIN != 0
                     {
-                        let measured = a
-                            .composer
-                            .borrow_mut()
-                            .surface_mut()
-                            .handle_vsync_readable();
-                        pacer.on_vsync_signal(elapsed_ns(&clk), measured);
+                        let (saw_edge, measured) =
+                            a.composer.borrow_mut().surface_mut().poll_vsync_edge();
+                        if saw_edge {
+                            pacer.on_vsync_signal(elapsed_ns(&clk), measured);
+                        }
                     }
                 }
                 a.composer.borrow_mut().maybe_flush_stats();

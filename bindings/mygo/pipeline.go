@@ -3,20 +3,28 @@ package solion
 import (
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 // DataPipe decouples background data producers from the UI render loop using
-// single-edge wake coalescing, optional change deduplication, and hidden-page gating.
+// single-edge wake coalescing, optional change deduplication, deadband hysteresis,
+// leading/trailing debounce, and hidden-page gating.
 type DataPipe[T any] struct {
-	mu      sync.Mutex
-	latest  T
-	hasNew  bool
-	hasEq   bool
-	eq      func(a, b T) bool
-	active  atomic.Bool
-	version atomic.Uint64
-	seenVer atomic.Uint64
-	waker   func()
+	mu          sync.Mutex
+	latest      T
+	hasNew      bool
+	hasEq       bool
+	eq          func(a, b T) bool
+	lastPubAt   time.Time
+	hasLastPub  bool
+	hasDeferred bool
+	deferred    T
+	flushTimer  *time.Timer
+	closed      bool
+	active      atomic.Bool
+	version     atomic.Uint64
+	seenVer     atomic.Uint64
+	waker       func()
 }
 
 // NewDataPipe 创建带唤醒合并与离屏页面门控的异步数据管道
@@ -74,6 +82,106 @@ func (p *DataPipe[T]) PublishIfChanged(value T) bool {
 	return true
 }
 
+// PublishWithDeadband 基于基准值滞回死区发布，过滤微幅抖动但保留漂移累计触发
+// 请求体
+// value 新数据快照，significant 判定相对基准是否显著变化的函数
+// 响应体
+// true 表示突破死区并发布，false 表示抖动已抑制
+func (p *DataPipe[T]) PublishWithDeadband(value T, significant func(baseline, candidate T) bool) bool {
+	p.mu.Lock()
+	if p.hasEq && significant != nil && !significant(p.latest, value) {
+		p.mu.Unlock()
+		return false
+	}
+	p.latest = value
+	p.hasNew = true
+	p.hasEq = true
+	p.mu.Unlock()
+	p.version.Add(1)
+	if p.active.Load() && p.waker != nil {
+		p.waker()
+	}
+	return true
+}
+
+// PublishDebounced 执行首尾防抖发布：静默期立即推送，窗口内合并并在期满补推最终值
+// 请求体
+// value 新数据快照，minInterval 最小推送间隔
+// 响应体
+// true 表示已立即发布，false 表示已合并至尾随定时刷新
+func (p *DataPipe[T]) PublishDebounced(value T, minInterval time.Duration) bool {
+	now := time.Now()
+	p.mu.Lock()
+	if minInterval <= 0 || !p.hasLastPub || now.Sub(p.lastPubAt) >= minInterval {
+		p.latest = value
+		p.hasNew = true
+		p.hasEq = true
+		p.hasLastPub = true
+		p.lastPubAt = now
+		p.hasDeferred = false
+		if p.flushTimer != nil {
+			p.flushTimer.Stop()
+			p.flushTimer = nil
+		}
+		p.mu.Unlock()
+		p.version.Add(1)
+		if p.active.Load() && p.waker != nil {
+			p.waker()
+		}
+		return true
+	}
+	p.deferred = value
+	p.hasDeferred = true
+	if p.flushTimer == nil && !p.closed {
+		wait := minInterval - now.Sub(p.lastPubAt)
+		p.flushTimer = time.AfterFunc(wait, p.flushDeferred)
+	}
+	p.mu.Unlock()
+	return false
+}
+
+// flushDeferred 在尾随防抖定时器到期后推送最后一条合并快照
+// 请求体
+// 无
+// 响应体
+// 无
+func (p *DataPipe[T]) flushDeferred() {
+	p.mu.Lock()
+	p.flushTimer = nil
+	if p.closed || !p.hasDeferred {
+		p.mu.Unlock()
+		return
+	}
+	val := p.deferred
+	p.hasDeferred = false
+	p.latest = val
+	p.hasNew = true
+	p.hasEq = true
+	p.hasLastPub = true
+	p.lastPubAt = time.Now()
+	p.mu.Unlock()
+	p.version.Add(1)
+	if p.active.Load() && p.waker != nil {
+		p.waker()
+	}
+}
+
+// Close 停止可能挂起的尾随防抖定时器
+// 请求体
+// 无
+// 响应体
+// 无
+func (p *DataPipe[T]) Close() {
+	p.mu.Lock()
+	p.closed = true
+	p.hasDeferred = false
+	if p.flushTimer != nil {
+		p.flushTimer.Stop()
+		p.flushTimer = nil
+	}
+	p.mu.Unlock()
+}
+
 // SetActive 控制离屏页面门控，重新激活且有未读数据时立即补唤醒
 // 请求体
 // active true 启用唤醒，false 抑制唤醒
@@ -121,17 +229,19 @@ type AsyncResult[Resp any] struct {
 // AsyncFetcher runs background data fetches without blocking the UI thread,
 // automatically superseding stale queued requests during rapid page switching.
 type AsyncFetcher[Req any, Resp any] struct {
-	mu         sync.Mutex
-	hasPending bool
-	pendingID  uint64
-	pendingReq Req
-	closed     bool
-	notify     chan struct{}
-	done       chan struct{}
-	nextID     atomic.Uint64
-	latestID   atomic.Uint64
-	superseded atomic.Uint64
-	Results    *DataPipe[AsyncResult[Resp]]
+	mu          sync.Mutex
+	hasPending  bool
+	pendingID   uint64
+	pendingReq  Req
+	submittedAt time.Time
+	debounce    time.Duration
+	closed      bool
+	notify      chan struct{}
+	done        chan struct{}
+	nextID      atomic.Uint64
+	latestID    atomic.Uint64
+	superseded  atomic.Uint64
+	Results     *DataPipe[AsyncResult[Resp]]
 }
 
 // NewAsyncFetcher 启动后台异步拉取协程并绑定结果数据管道
@@ -140,17 +250,27 @@ type AsyncFetcher[Req any, Resp any] struct {
 // 响应体
 // AsyncFetcher 实例指针
 func NewAsyncFetcher[Req any, Resp any](waker func(), handler func(Req) Resp) *AsyncFetcher[Req, Resp] {
+	return NewDebouncedAsyncFetcher[Req, Resp](0, waker, handler)
+}
+
+// NewDebouncedAsyncFetcher 启动带静默期请求防抖的后台异步拉取协程
+// 请求体
+// debounce 静默防抖时长（<=0 不延迟），waker 结果唤醒回调，handler 后台业务查询函数
+// 响应体
+// AsyncFetcher 实例指针
+func NewDebouncedAsyncFetcher[Req any, Resp any](debounce time.Duration, waker func(), handler func(Req) Resp) *AsyncFetcher[Req, Resp] {
 	var zero AsyncResult[Resp]
 	f := &AsyncFetcher[Req, Resp]{
-		notify:  make(chan struct{}, 1),
-		done:    make(chan struct{}),
-		Results: NewDataPipe[AsyncResult[Resp]](zero, waker, nil),
+		debounce: debounce,
+		notify:   make(chan struct{}, 1),
+		done:     make(chan struct{}),
+		Results:  NewDataPipe[AsyncResult[Resp]](zero, waker, nil),
 	}
 	go f.run(handler)
 	return f
 }
 
-// run 持续消费最新请求并丢弃过期响应
+// run 持续消费最新请求并按静默防抖窗口合并高频请求
 // 请求体
 // handler 业务查询函数
 // 响应体
@@ -168,6 +288,19 @@ func (f *AsyncFetcher[Req, Resp]) run(handler func(Req) Resp) {
 			if !f.hasPending {
 				f.mu.Unlock()
 				break
+			}
+			if f.debounce > 0 {
+				due := f.submittedAt.Add(f.debounce)
+				if wait := time.Until(due); wait > 0 {
+					f.mu.Unlock()
+					t := time.NewTimer(wait)
+					select {
+					case <-f.notify:
+					case <-t.C:
+					}
+					t.Stop()
+					continue
+				}
 			}
 			id, req := f.pendingID, f.pendingReq
 			f.hasPending = false
@@ -200,6 +333,7 @@ func (f *AsyncFetcher[Req, Resp]) Request(req Req) uint64 {
 	}
 	f.pendingID = id
 	f.pendingReq = req
+	f.submittedAt = time.Now()
 	f.hasPending = true
 	f.mu.Unlock()
 	select {

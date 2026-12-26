@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"image"
 	"image/color"
+	"math"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -418,5 +420,184 @@ func TestAsyncDataPipeFetcherStatsAndCapture(t *testing.T) {
 	ppm, err := os.ReadFile(ppmPath)
 	if err != nil || len(ppm) < 32*16*3 {
 		t.Fatalf("invalid front.ppm: len=%d err=%v", len(ppm), err)
+	}
+}
+
+// TestMultiLayerDebounceDeadbandAndContactBounce 验证触控防抖、数据死区滞回、首尾防抖管道与静默期请求合并
+func TestMultiLayerDebounceDeadbandAndContactBounce(t *testing.T) {
+	// 1. Touch contact-bounce at same spot within 5ms produces 1 click; distinct tap passes immediately.
+	reqNative := os.Getenv("SOLION_REQUIRE_NATIVE") == "1"
+	eng, err := Open(Config{
+		Backend:       BackendHeadless,
+		Width:         160,
+		Height:        100,
+		RequireNative: reqNative,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = eng.Close() }()
+
+	img := image.NewRGBA(image.Rect(0, 0, 160, 100))
+	leg := &mockLegacyTester{img: img}
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
+	defer cancel()
+	go func() {
+		time.Sleep(10 * time.Millisecond)
+		_ = eng.InjectTouchTest(TouchDown, 25, 25)
+		_ = eng.InjectTouchTest(TouchUp, 25, 25)
+		time.Sleep(5 * time.Millisecond)
+		// Same-spot contact bounce should be absorbed.
+		_ = eng.InjectTouchTest(TouchDown, 26, 24)
+		_ = eng.InjectTouchTest(TouchUp, 26, 24)
+		time.Sleep(5 * time.Millisecond)
+		// Distinct-spot tap (> TouchSlop) should pass immediately.
+		_ = eng.InjectTouchTest(TouchDown, 60, 25)
+		_ = eng.InjectTouchTest(TouchUp, 60, 25)
+	}()
+	if err := RunLegacyTester(ctx, eng, leg, LoopOptions{TapDebounce: 35 * time.Millisecond}); err != nil {
+		t.Fatalf("RunLegacyTester: %v", err)
+	}
+	if leg.presses != 2 || leg.rels != 2 {
+		t.Fatalf("expected 2 presses/releases (bounce suppressed, distinct kept), got press=%d rel=%d", leg.presses, leg.rels)
+	}
+
+	// 2. DataPipe baseline-anchored deadband filters micro-noise and publishes cumulative drift.
+	var dbWakes int
+	dbPipe := NewDataPipe[float64](52.000, func() { dbWakes++ }, nil)
+	sig := func(base, cand float64) bool { return math.Abs(base-cand) >= 0.010 }
+	if !dbPipe.PublishWithDeadband(52.000, sig) {
+		t.Fatalf("expected initial anchor publish")
+	}
+	if dbPipe.PublishWithDeadband(52.004, sig) || dbPipe.PublishWithDeadband(51.996, sig) {
+		t.Fatalf("expected micro-noise suppression")
+	}
+	if !dbPipe.PublishWithDeadband(52.011, sig) {
+		t.Fatalf("expected cumulative drift publish")
+	}
+	if dbWakes != 2 {
+		t.Fatalf("expected 2 wakes, got %d", dbWakes)
+	}
+
+	// 3. DataPipe leading+trailing debounce delivers first immediately, suppresses burst, flushes final.
+	var thWakes atomic.Int32
+	thPipe := NewDataPipe[int](0, func() { thWakes.Add(1) }, nil)
+	defer thPipe.Close()
+	if !thPipe.PublishDebounced(1, 35*time.Millisecond) {
+		t.Fatalf("expected leading edge publish")
+	}
+	for i := 2; i <= 25; i++ {
+		if thPipe.PublishDebounced(i, 35*time.Millisecond) {
+			t.Fatalf("expected mid-burst value %d to be throttled", i)
+		}
+	}
+	if v, ok := thPipe.Poll(); !ok || v != 1 {
+		t.Fatalf("expected leading 1, got v=%d ok=%v", v, ok)
+	}
+	if thWakes.Load() != 1 {
+		t.Fatalf("expected 1 leading wake, got %d", thWakes.Load())
+	}
+	deadline := time.Now().Add(500 * time.Millisecond)
+	var gotTrail int
+	var okTrail bool
+	for time.Now().Before(deadline) {
+		if v, ok := thPipe.Poll(); ok {
+			gotTrail, okTrail = v, true
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !okTrail || gotTrail != 25 || thWakes.Load() != 2 {
+		t.Fatalf("expected trailing flush 25 with 2 total wakes, got v=%d ok=%v wakes=%d", gotTrail, okTrail, thWakes.Load())
+	}
+
+	// 4. Native C-ABI BytePipe debounced publish (when native libsolion is loaded).
+	if eng.UsingNative() {
+		bp, err := eng.NewBytePipe()
+		if err != nil {
+			t.Fatalf("NewBytePipe: %v", err)
+		}
+		defer bp.Close()
+		if sent, err := bp.PublishDebounced([]byte("lead"), 30*time.Millisecond); err != nil || !sent {
+			t.Fatalf("BytePipe lead: sent=%v err=%v", sent, err)
+		}
+		if sent, err := bp.PublishDebounced([]byte("tail"), 30*time.Millisecond); err != nil || sent {
+			t.Fatalf("BytePipe tail should defer: sent=%v err=%v", sent, err)
+		}
+		buf := make([]byte, 32)
+		if got, ok, err := bp.Poll(buf); err != nil || !ok || string(got) != "lead" {
+			t.Fatalf("BytePipe poll lead: got=%q ok=%v err=%v", got, ok, err)
+		}
+		time.Sleep(38 * time.Millisecond)
+		if got, ok, err := bp.Poll(buf); err != nil || !ok || string(got) != "tail" {
+			t.Fatalf("BytePipe poll tail: got=%q ok=%v err=%v", got, ok, err)
+		}
+	}
+
+	// 5. NewDebouncedAsyncFetcher collapses a 10-request burst into 1 settled backend call.
+	var calls atomic.Int32
+	fetcher := NewDebouncedAsyncFetcher[int, int](30*time.Millisecond, nil, func(q int) int {
+		calls.Add(1)
+		return q * 100
+	})
+	defer fetcher.Close()
+	var lastID uint64
+	for q := 1; q <= 10; q++ {
+		lastID = fetcher.Request(q)
+		time.Sleep(3 * time.Millisecond)
+	}
+	dl := time.Now().Add(time.Second)
+	var res AsyncResult[int]
+	for time.Now().Before(dl) {
+		if r, ok := fetcher.Results.Poll(); ok {
+			res = r
+			break
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	if !res.Valid || res.RequestID != lastID || res.Payload != 1000 || calls.Load() != 1 {
+		t.Fatalf("expected 1 settled call %d=>1000, got res=%+v calls=%d", lastID, res, calls.Load())
+	}
+}
+
+// TestMygoLoopCoalescesHighRateTouchBurstTo60Hz 验证高频触控拖拽合并为 60Hz 帧率且不丢滚动位移
+func TestMygoLoopCoalescesHighRateTouchBurstTo60Hz(t *testing.T) {
+	reqNative := os.Getenv("SOLION_REQUIRE_NATIVE") == "1"
+	eng, err := Open(Config{
+		Backend:       BackendHeadless,
+		Width:         200,
+		Height:        200,
+		RequireNative: reqNative,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = eng.Close() }()
+
+	img := image.NewRGBA(image.Rect(0, 0, 200, 200))
+	leg := &mockLegacyTester{img: img}
+	ctx, cancel := context.WithTimeout(context.Background(), 55*time.Millisecond)
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		time.Sleep(18 * time.Millisecond)
+		_ = eng.InjectTouchTest(TouchDown, 100, 20)
+		for i := 1; i <= 20; i++ {
+			_ = eng.InjectTouchTest(TouchMove, 100, int32(20+i*5))
+		}
+		_ = eng.InjectTouchTest(TouchUp, 100, 120)
+	}()
+	if err := RunLegacyTester(ctx, eng, leg, LoopOptions{TargetFPS: 60}); err != nil {
+		<-done
+		t.Fatalf("RunLegacyTester: %v", err)
+	}
+	<-done
+	if leg.scrolls < 1 {
+		t.Fatalf("expected scroll events dispatched, got %d", leg.scrolls)
+	}
+	// Initial frame + 1 paced frame (plus at most 1 flush frame) instead of 20 unpaced redraws.
+	if leg.frames > 3 {
+		t.Fatalf("expected high-rate burst coalesced to <= 3 frames, got %d", leg.frames)
 	}
 }

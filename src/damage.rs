@@ -287,6 +287,7 @@ impl DamageRegion {
     }
 
     /// Copies only changed leading/trailing sub-spans of dirty rows, returning copied bytes.
+    /// Uses 8-pixel prefix/suffix skips to keep clean cache lines untouched.
     pub fn diff_copy_to_surface(
         &self,
         src: &[PixelArgb8888],
@@ -308,12 +309,36 @@ impl DamageRegion {
                     continue;
                 }
                 let (sr, dr) = (&src[s0..s0 + w], &mut dst[d0..d0 + w]);
-                let Some(first) = sr.iter().zip(dr.iter()).position(|(a, b)| a != b) else {
+                let (sc, _) = sr.as_chunks::<8>();
+                let (dc, _) = dr.as_chunks::<8>();
+                let mut lead = 0usize;
+                for (a, b) in sc.iter().zip(dc.iter()) {
+                    if a == b {
+                        lead += 8;
+                    } else {
+                        break;
+                    }
+                }
+                let Some(rel_first) = sr[lead..]
+                    .iter()
+                    .zip(dr[lead..].iter())
+                    .position(|(a, b)| a != b)
+                else {
                     continue;
                 };
-                let last = sr[first..]
+                let first = lead + rel_first;
+                let mut tail_end = w;
+                while tail_end - first >= 8 {
+                    let s_pos = tail_end - 8;
+                    if sr[s_pos..tail_end] == dr[s_pos..tail_end] {
+                        tail_end -= 8;
+                    } else {
+                        break;
+                    }
+                }
+                let last = sr[first..tail_end]
                     .iter()
-                    .zip(dr[first..].iter())
+                    .zip(dr[first..tail_end].iter())
                     .rposition(|(a, b)| a != b)
                     .map_or(first, |p| first + p + 1);
                 dr[first..last].copy_from_slice(&sr[first..last]);
@@ -365,6 +390,7 @@ impl DamageRegion {
             );
             let row_bytes = w.saturating_mul(4);
             let x_bytes = x.saturating_mul(4);
+            let mut band: Option<(u32, u32, u32, u32)> = None; // (x0, y0, x1, y1_excl)
             for row in y..y + h {
                 let s0 = match row
                     .checked_mul(src_stride_bytes)
@@ -392,13 +418,21 @@ impl DamageRegion {
                 };
                 if let Some((first, last)) = span {
                     px += last - first;
-                    actual.add(Rect::new(
-                        (x + first) as u32,
-                        row as u32,
-                        (last - first) as u32,
-                        1,
-                    ));
+                    let (bx0, bx1, ry) = ((x + first) as u32, (x + last) as u32, row as u32);
+                    match band {
+                        Some((ex0, ey0, ex1, ey1)) if ry <= ey1.saturating_add(2) => {
+                            band = Some((ex0.min(bx0), ey0, ex1.max(bx1), ry + 1));
+                        }
+                        Some((ex0, ey0, ex1, ey1)) => {
+                            actual.add(Rect::new(ex0, ey0, ex1 - ex0, ey1 - ey0));
+                            band = Some((bx0, ry, bx1, ry + 1));
+                        }
+                        None => band = Some((bx0, ry, bx1, ry + 1)),
+                    }
                 }
+            }
+            if let Some((ex0, ey0, ex1, ey1)) = band {
+                actual.add(Rect::new(ex0, ey0, ex1 - ex0, ey1 - ey0));
             }
         }
         (actual, px * 4)
@@ -461,29 +495,42 @@ unsafe fn diff_write_rgba_row_avx2(
     (first < last).then_some((first, last))
 }
 
-#[inline]
-fn diff_write_rgba_row(src: &[u8], dst: &mut [PixelArgb8888]) -> Option<(usize, usize)> {
-    #[cfg(target_arch = "x86_64")]
-    if std::is_x86_feature_detected!("avx2") {
-        return unsafe { diff_write_rgba_row_avx2(src, dst) };
-    }
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn diff_write_rgba_row_neon(
+    src: &[u8],
+    dst: &mut [PixelArgb8888],
+) -> Option<(usize, usize)> {
+    use core::arch::aarch64::*;
     let (sc, st) = src.as_chunks::<16>();
     let (dc, dt) = dst.as_chunks_mut::<4>();
     let (mut first, mut last) = (usize::MAX, 0usize);
+    let idx_arr: [u8; 16] = [2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15];
+    let tbl_idx = unsafe { vld1q_u8(idx_arr.as_ptr()) };
+    let alpha = vdupq_n_u32(0xff00_0000);
     for (ci, (s4, d4)) in sc.iter().zip(dc.iter_mut()).enumerate() {
         let base = ci * 4;
-        for (j, (px, d)) in s4.as_chunks::<4>().0.iter().zip(d4.iter_mut()).enumerate() {
-            let val = rgba_word_to_argb(read_le_u32(px));
-            if d.0 != val {
-                d.0 = val;
-                first = first.min(base + j);
-                last = last.max(base + j + 1);
+        unsafe {
+            let v = vld1q_u8(s4.as_ptr());
+            let swizzled = vreinterpretq_u32_u8(vqtbl1q_u8(v, tbl_idx));
+            let converted = vorrq_u32(swizzled, alpha);
+            let cur = vld1q_u32(d4.as_ptr().cast::<u32>());
+            if vminvq_u32(vceqq_u32(converted, cur)) != u32::MAX {
+                let mut tmp = [0u32; 4];
+                vst1q_u32(tmp.as_mut_ptr(), converted);
+                for (j, (&val, d)) in tmp.iter().zip(d4.iter_mut()).enumerate() {
+                    if d.0 != val {
+                        d.0 = val;
+                        first = first.min(base + j);
+                        last = last.max(base + j + 1);
+                    }
+                }
             }
         }
     }
     let tail_base = sc.len() * 4;
-    for (ti, (px, d)) in st.as_chunks::<4>().0.iter().zip(dt.iter_mut()).enumerate() {
-        let val = rgba_word_to_argb(read_le_u32(px));
+    for (ti, (s4, d)) in st.as_chunks::<4>().0.iter().zip(dt.iter_mut()).enumerate() {
+        let val = rgba_word_to_argb(read_le_u32(s4));
         if d.0 != val {
             d.0 = val;
             first = first.min(tail_base + ti);
@@ -491,6 +538,52 @@ fn diff_write_rgba_row(src: &[u8], dst: &mut [PixelArgb8888]) -> Option<(usize, 
         }
     }
     (first < last).then_some((first, last))
+}
+
+#[inline]
+fn diff_write_rgba_row(src: &[u8], dst: &mut [PixelArgb8888]) -> Option<(usize, usize)> {
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx2") {
+        return unsafe { diff_write_rgba_row_avx2(src, dst) };
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        return unsafe { diff_write_rgba_row_neon(src, dst) };
+    }
+    #[allow(unreachable_code)]
+    {
+        let (sc, st) = src.as_chunks::<16>();
+        let (dc, dt) = dst.as_chunks_mut::<4>();
+        let (mut first, mut last) = (usize::MAX, 0usize);
+        for (ci, (s4, d4)) in sc.iter().zip(dc.iter_mut()).enumerate() {
+            let base = ci * 4;
+            let raw = s4.as_chunks::<4>().0;
+            let v0 = rgba_word_to_argb(read_le_u32(&raw[0]));
+            let v1 = rgba_word_to_argb(read_le_u32(&raw[1]));
+            let v2 = rgba_word_to_argb(read_le_u32(&raw[2]));
+            let v3 = rgba_word_to_argb(read_le_u32(&raw[3]));
+            if d4[0].0 == v0 && d4[1].0 == v1 && d4[2].0 == v2 && d4[3].0 == v3 {
+                continue;
+            }
+            for (j, (val, d)) in [v0, v1, v2, v3].into_iter().zip(d4.iter_mut()).enumerate() {
+                if d.0 != val {
+                    d.0 = val;
+                    first = first.min(base + j);
+                    last = last.max(base + j + 1);
+                }
+            }
+        }
+        let tail_base = sc.len() * 4;
+        for (ti, (px, d)) in st.as_chunks::<4>().0.iter().zip(dt.iter_mut()).enumerate() {
+            let val = rgba_word_to_argb(read_le_u32(px));
+            if d.0 != val {
+                d.0 = val;
+                first = first.min(tail_base + ti);
+                last = last.max(tail_base + ti + 1);
+            }
+        }
+        (first < last).then_some((first, last))
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -534,23 +627,32 @@ unsafe fn diff_write_bgra_row_avx2(
     (first < last).then_some((first, last))
 }
 
-#[inline]
-fn diff_write_bgra_row(src: &[u8], dst: &mut [PixelArgb8888]) -> Option<(usize, usize)> {
-    #[cfg(target_arch = "x86_64")]
-    if std::is_x86_feature_detected!("avx2") {
-        return unsafe { diff_write_bgra_row_avx2(src, dst) };
-    }
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn diff_write_bgra_row_neon(
+    src: &[u8],
+    dst: &mut [PixelArgb8888],
+) -> Option<(usize, usize)> {
+    use core::arch::aarch64::*;
     let (sc, st) = src.as_chunks::<16>();
     let (dc, dt) = dst.as_chunks_mut::<4>();
     let (mut first, mut last) = (usize::MAX, 0usize);
+    let alpha = vdupq_n_u32(0xff00_0000);
     for (ci, (s4, d4)) in sc.iter().zip(dc.iter_mut()).enumerate() {
         let base = ci * 4;
-        for (j, (px, d)) in s4.as_chunks::<4>().0.iter().zip(d4.iter_mut()).enumerate() {
-            let val = bgra_word_to_argb(read_le_u32(px));
-            if d.0 != val {
-                d.0 = val;
-                first = first.min(base + j);
-                last = last.max(base + j + 1);
+        unsafe {
+            let converted = vorrq_u32(vld1q_u32(s4.as_ptr().cast::<u32>()), alpha);
+            let cur = vld1q_u32(d4.as_ptr().cast::<u32>());
+            if vminvq_u32(vceqq_u32(converted, cur)) != u32::MAX {
+                let mut tmp = [0u32; 4];
+                vst1q_u32(tmp.as_mut_ptr(), converted);
+                for (j, (&val, d)) in tmp.iter().zip(d4.iter_mut()).enumerate() {
+                    if d.0 != val {
+                        d.0 = val;
+                        first = first.min(base + j);
+                        last = last.max(base + j + 1);
+                    }
+                }
             }
         }
     }
@@ -564,6 +666,52 @@ fn diff_write_bgra_row(src: &[u8], dst: &mut [PixelArgb8888]) -> Option<(usize, 
         }
     }
     (first < last).then_some((first, last))
+}
+
+#[inline]
+fn diff_write_bgra_row(src: &[u8], dst: &mut [PixelArgb8888]) -> Option<(usize, usize)> {
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx2") {
+        return unsafe { diff_write_bgra_row_avx2(src, dst) };
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        return unsafe { diff_write_bgra_row_neon(src, dst) };
+    }
+    #[allow(unreachable_code)]
+    {
+        let (sc, st) = src.as_chunks::<16>();
+        let (dc, dt) = dst.as_chunks_mut::<4>();
+        let (mut first, mut last) = (usize::MAX, 0usize);
+        for (ci, (s4, d4)) in sc.iter().zip(dc.iter_mut()).enumerate() {
+            let base = ci * 4;
+            let raw = s4.as_chunks::<4>().0;
+            let v0 = bgra_word_to_argb(read_le_u32(&raw[0]));
+            let v1 = bgra_word_to_argb(read_le_u32(&raw[1]));
+            let v2 = bgra_word_to_argb(read_le_u32(&raw[2]));
+            let v3 = bgra_word_to_argb(read_le_u32(&raw[3]));
+            if d4[0].0 == v0 && d4[1].0 == v1 && d4[2].0 == v2 && d4[3].0 == v3 {
+                continue;
+            }
+            for (j, (val, d)) in [v0, v1, v2, v3].into_iter().zip(d4.iter_mut()).enumerate() {
+                if d.0 != val {
+                    d.0 = val;
+                    first = first.min(base + j);
+                    last = last.max(base + j + 1);
+                }
+            }
+        }
+        let tail_base = sc.len() * 4;
+        for (ti, (px, d)) in st.as_chunks::<4>().0.iter().zip(dt.iter_mut()).enumerate() {
+            let val = bgra_word_to_argb(read_le_u32(px));
+            if d.0 != val {
+                d.0 = val;
+                first = first.min(tail_base + ti);
+                last = last.max(tail_base + ti + 1);
+            }
+        }
+        (first < last).then_some((first, last))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

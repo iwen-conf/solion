@@ -214,12 +214,49 @@ unsafe fn blend_avx2(s: &mut [PixelArgb8888], inv: u32, rb: u32, g: u32) {
     blend_4wide(tail, inv, rb, g);
 }
 
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn blend_neon(s: &mut [PixelArgb8888], inv: u32, rb: u32, g: u32) {
+    use core::arch::aarch64::*;
+    let (cs, tail) = s.as_chunks_mut::<4>();
+    let v_inv = vdup_n_u8(inv as u8);
+    let v_half = vdupq_n_u16(128);
+    let v_src = vdupq_n_u32(0xff00_0000 | rb | (g << 8));
+    for c in cs {
+        let ptr = c.as_mut_ptr().cast::<u8>();
+        unsafe {
+            let px = vld1q_u8(ptr);
+            let lo = vget_low_u8(px);
+            let hi = vget_high_u8(px);
+            let t_lo = vaddq_u16(vmull_u8(lo, v_inv), v_half);
+            let r_lo = vshrn_n_u16(vaddq_u16(t_lo, vshrq_n_u16(t_lo, 8)), 8);
+            let t_hi = vaddq_u16(vmull_u8(hi, v_inv), v_half);
+            let r_hi = vshrn_n_u16(vaddq_u16(t_hi, vshrq_n_u16(t_hi, 8)), 8);
+            let scaled = vreinterpretq_u32_u8(vcombine_u8(r_lo, r_hi));
+            // Keep alpha lane 0xff via v_src; add premultiplied RGB channels.
+            let rgb_scaled = vandq_u32(scaled, vdupq_n_u32(0x00ff_ffff));
+            let out = vaddq_u8(
+                vreinterpretq_u8_u32(rgb_scaled),
+                vreinterpretq_u8_u32(v_src),
+            );
+            vst1q_u8(ptr, out);
+        }
+    }
+    blend_4wide(tail, inv, rb, g);
+}
+
 pub(crate) fn blend_span(s: &mut [PixelArgb8888], inv: u32, rb: u32, g: u32) {
     #[cfg(target_arch = "x86_64")]
     if std::is_x86_feature_detected!("avx2") {
         unsafe { blend_avx2(s, inv, rb, g) };
         return;
     }
+    #[cfg(target_arch = "aarch64")]
+    {
+        unsafe { blend_neon(s, inv, rb, g) };
+        return;
+    }
+    #[allow(unreachable_code)]
     blend_4wide(s, inv, rb, g);
 }
 
@@ -350,12 +387,84 @@ impl<'a> Canvas2d<'a> {
             return;
         }
         let c = PremulColor {
-            alpha: ((pm.alpha as u32 * cov) / 255) as u8,
-            red: ((pm.red as u32 * cov) / 255) as u8,
-            green: ((pm.green as u32 * cov) / 255) as u8,
-            blue: ((pm.blue as u32 * cov) / 255) as u8,
+            alpha: div255(pm.alpha as u32 * cov) as u8,
+            red: div255(pm.red as u32 * cov) as u8,
+            green: div255(pm.green as u32 * cov) as u8,
+            blue: div255(pm.blue as u32 * cov) as u8,
         };
         self.pixels[y as usize * self.stride + x as usize].blend_premul(c);
+    }
+
+    /// Shifts surviving pixels inside `viewport` by `(dx, dy)` in-place (overlap-safe) and
+    /// returns a [`DamageRegion`] containing only the newly exposed strips needing redraw.
+    /// (A positive `dy` moves content downward, exposing a strip along the top edge.)
+    pub fn scroll_rect_expose(
+        &mut self,
+        viewport: Rect,
+        dx: i32,
+        dy: i32,
+    ) -> crate::damage::DamageRegion {
+        use crate::damage::DamageRegion;
+        let Some(vp) = Rect::clip_to_canvas(
+            viewport.x as i32,
+            viewport.y as i32,
+            viewport.width,
+            viewport.height,
+            self.width.max(0) as u32,
+            self.height.max(0) as u32,
+        ) else {
+            return DamageRegion::EMPTY;
+        };
+        if dx == 0 && dy == 0 {
+            return DamageRegion::EMPTY;
+        }
+        let (adx, ady) = (dx.unsigned_abs(), dy.unsigned_abs());
+        if adx >= vp.width || ady >= vp.height {
+            let mut full = DamageRegion::EMPTY;
+            full.add(vp);
+            return full;
+        }
+        let copy_w = (vp.width - adx) as usize;
+        let copy_h = (vp.height - ady) as usize;
+        let (vx, vy) = (vp.x as usize, vp.y as usize);
+        let (sx_base, dx_base) = if dx >= 0 {
+            (vx, vx + adx as usize)
+        } else {
+            (vx + adx as usize, vx)
+        };
+        if dy > 0 {
+            let sy_start = vy;
+            let dy_start = vy + ady as usize;
+            for r in (0..copy_h).rev() {
+                let s0 = (sy_start + r) * self.stride + sx_base;
+                let d0 = (dy_start + r) * self.stride + dx_base;
+                if s0 + copy_w <= self.pixels.len() && d0 + copy_w <= self.pixels.len() {
+                    self.pixels.copy_within(s0..s0 + copy_w, d0);
+                }
+            }
+        } else {
+            let sy_start = vy + ady as usize;
+            let dy_start = vy;
+            for r in 0..copy_h {
+                let s0 = (sy_start + r) * self.stride + sx_base;
+                let d0 = (dy_start + r) * self.stride + dx_base;
+                if s0 + copy_w <= self.pixels.len() && d0 + copy_w <= self.pixels.len() {
+                    self.pixels.copy_within(s0..s0 + copy_w, d0);
+                }
+            }
+        }
+        let mut exposed = DamageRegion::EMPTY;
+        if dy > 0 {
+            exposed.add(Rect::new(vp.x, vp.y, vp.width, ady));
+        } else if dy < 0 {
+            exposed.add(Rect::new(vp.x, vp.y + vp.height - ady, vp.width, ady));
+        }
+        if dx > 0 {
+            exposed.add(Rect::new(vp.x, vp.y, adx, vp.height));
+        } else if dx < 0 {
+            exposed.add(Rect::new(vp.x + vp.width - adx, vp.y, adx, vp.height));
+        }
+        exposed
     }
 
     pub fn draw_rounded_rect(&mut self, outer: [i32; 4], rad: [i32; 4], pm: PremulColor) {
@@ -981,5 +1090,50 @@ mod tests {
         assert_eq!(rgba_word_to_argb(rgba), 0xff12_3456);
         let bgra = u32::from_le_bytes([0x56, 0x34, 0x12, 0x78]);
         assert_eq!(bgra_word_to_argb(bgra), 0xff12_3456);
+    }
+
+    #[test]
+    fn scroll_rect_expose_matches_reference_in_all_directions() {
+        let (w, h) = (16usize, 12usize);
+        let vp = Rect::new(2, 2, 10, 8);
+        let make_buf = || {
+            (0..w * h)
+                .map(|i| PixelArgb8888(0xff00_0000 | (i as u32 * 13)))
+                .collect::<Vec<_>>()
+        };
+        for (dx, dy) in [(0, 2), (0, -3), (2, 0), (-3, 0), (2, 1), (-1, -2)] {
+            let orig = make_buf();
+            let mut got = orig.clone();
+            let mut cv = Canvas2d::new(&mut got, w, w as i32, h as i32);
+            let exposed = cv.scroll_rect_expose(vp, dx, dy);
+            assert!(!exposed.is_empty());
+            for y in 0..h {
+                for x in 0..w {
+                    let in_vp = (2..12).contains(&x) && (2..10).contains(&y);
+                    if !in_vp {
+                        assert_eq!(got[y * w + x], orig[y * w + x], "outside vp ({dx},{dy})");
+                        continue;
+                    }
+                    let sx = x as i32 - dx;
+                    let sy = y as i32 - dy;
+                    let from_overlap = (2..12).contains(&sx) && (2..10).contains(&sy);
+                    if from_overlap {
+                        assert_eq!(
+                            got[y * w + x],
+                            orig[sy as usize * w + sx as usize],
+                            "overlap ({dx},{dy}) at ({x},{y})"
+                        );
+                    } else {
+                        let covered = exposed.as_slice().iter().any(|r| {
+                            x >= r.x as usize
+                                && x < (r.x + r.width) as usize
+                                && y >= r.y as usize
+                                && y < (r.y + r.height) as usize
+                        });
+                        assert!(covered, "uncovered exposed pixel ({x},{y}) for ({dx},{dy})");
+                    }
+                }
+            }
+        }
     }
 }

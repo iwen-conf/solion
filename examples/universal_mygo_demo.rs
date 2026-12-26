@@ -109,10 +109,42 @@ fn main() {
         iters.max(200),
     ) * 1000.0;
 
+    // Smoothness benchmark 2: full Canvas2d viewport redraw vs in-place scroll_rect_expose + 8px strip.
+    let vp = Rect::new(24, 142, 976, 434);
+    let mut scroll_buf = vec![solion::PixelArgb8888(0xff10_2030); (w * h) as usize];
+    let full_scroll_us = median_us(
+        || {
+            let mut cv = solion::Canvas2d::new(&mut scroll_buf, w as usize, w as i32, h as i32);
+            for row in 0..9 {
+                cv.fill_rect(
+                    Rect::new(24, 142 + row * 48, 976, 40),
+                    PremulColor::from_rgba(24, 48, 84, 220),
+                );
+            }
+            std::hint::black_box(scroll_buf[142 * w as usize + 24].0);
+        },
+        iters,
+    );
+    let fast_scroll_us = median_us(
+        || {
+            let mut cv = solion::Canvas2d::new(&mut scroll_buf, w as usize, w as i32, h as i32);
+            let exp = cv.scroll_rect_expose(vp, 0, -8);
+            for &r in exp.as_slice() {
+                cv.fill_rect(r, PremulColor::from_rgba(24, 48, 84, 220));
+            }
+            std::hint::black_box(scroll_buf[142 * w as usize + 24].0);
+        },
+        iters,
+    );
+
     println!("universal_mygo_demo (1024x600, DirectDmaBuf, zero-Slint):");
     println!("  canvas2d_full_us      : {full_cv_us:.1}");
     println!("  mygo_rgba_skip_us     : {skip_rgba_us:.1}");
     println!("  mygo_rgba_hud_diff_us : {partial_rgba_us:.1}");
     println!("  mygo_bgra_hud_diff_us : {partial_bgra_us:.1}");
     println!("  datapipe_pub_poll_ns  : {pipe_poll_ns:.1}");
+    println!(
+        "  scroll_976x434_us     : full={full_scroll_us:.1} fast={fast_scroll_us:.1} speedup={:.2}x",
+        full_scroll_us / fast_scroll_us.max(0.01)
+    );
 }

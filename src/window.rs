@@ -121,6 +121,7 @@ pub struct TelemetrySnapshot {
     pub render: LatencyStats,
     pub present: LatencyStats,
     pub vsync_wait: LatencyStats,
+    pub frame_jitter: LatencyStats,
 }
 
 impl TelemetrySnapshot {
@@ -139,7 +140,8 @@ impl TelemetrySnapshot {
                 "\"samples\":{},",
                 "\"render_us\":{{\"min\":{},\"p50\":{},\"p95\":{},\"max\":{}}},",
                 "\"present_us\":{{\"min\":{},\"p50\":{},\"p95\":{},\"max\":{}}},",
-                "\"vsync_wait_us\":{{\"min\":{},\"p50\":{},\"p95\":{},\"max\":{}}}}}\n"
+                "\"vsync_wait_us\":{{\"min\":{},\"p50\":{},\"p95\":{},\"max\":{}}},",
+                "\"jitter_us\":{{\"min\":{},\"p50\":{},\"p95\":{},\"max\":{}}}}}\n"
             ),
             self.backend,
             mode,
@@ -167,6 +169,10 @@ impl TelemetrySnapshot {
             self.vsync_wait.p50_us,
             self.vsync_wait.p95_us,
             self.vsync_wait.max_us,
+            self.frame_jitter.min_us,
+            self.frame_jitter.p50_us,
+            self.frame_jitter.p95_us,
+            self.frame_jitter.max_us,
         )
     }
 }
@@ -175,8 +181,11 @@ struct LatencyRing {
     render: [u64; RING_CAP],
     present: [u64; RING_CAP],
     vsync: [u64; RING_CAP],
+    jitter: [u64; RING_CAP],
     head: usize,
     len: usize,
+    jitter_head: usize,
+    jitter_len: usize,
 }
 
 impl LatencyRing {
@@ -185,8 +194,11 @@ impl LatencyRing {
             render: [0; RING_CAP],
             present: [0; RING_CAP],
             vsync: [0; RING_CAP],
+            jitter: [0; RING_CAP],
             head: 0,
             len: 0,
+            jitter_head: 0,
+            jitter_len: 0,
         }
     }
 
@@ -197,6 +209,14 @@ impl LatencyRing {
         self.head = (self.head + 1) % RING_CAP;
         if self.len < RING_CAP {
             self.len += 1;
+        }
+    }
+
+    fn push_jitter(&mut self, j_us: u64) {
+        self.jitter[self.jitter_head] = j_us;
+        self.jitter_head = (self.jitter_head + 1) % RING_CAP;
+        if self.jitter_len < RING_CAP {
+            self.jitter_len += 1;
         }
     }
 
@@ -368,6 +388,7 @@ pub struct FrameComposer {
     dirty_bytes_total: u64,
     ring: LatencyRing,
     stats_path: Option<PathBuf>,
+    capture_trigger_path: Option<PathBuf>,
     stats_interval: Duration,
     last_stats_flush: Instant,
     last_flushed_frame: u64,
@@ -378,6 +399,12 @@ impl FrameComposer {
     pub fn new(surface: Box<dyn DisplaySurface>, present_mode: PresentMode) -> Self {
         let (w, h) = (surface.width(), surface.height());
         let stats_path = default_stats_path(surface.backend_name());
+        let capture_trigger_path = {
+            let v = std::env::var("SOLION_CAPTURE_TRIGGER")
+                .unwrap_or_else(|_| DEFAULT_CAPTURE_TRIGGER.to_string());
+            let t = v.trim();
+            (!t.is_empty() && t != "0").then(|| PathBuf::from(t))
+        };
         Self {
             surface,
             present_mode,
@@ -396,6 +423,7 @@ impl FrameComposer {
             dirty_bytes_total: 0,
             ring: LatencyRing::new(),
             stats_path,
+            capture_trigger_path,
             stats_interval: default_stats_interval(),
             last_stats_flush: Instant::now(),
             last_flushed_frame: 0,
@@ -459,6 +487,7 @@ impl FrameComposer {
             render: LatencyRing::stats(&self.ring.render, self.ring.len),
             present: LatencyRing::stats(&self.ring.present, self.ring.len),
             vsync_wait: LatencyRing::stats(&self.ring.vsync, self.ring.len),
+            frame_jitter: LatencyRing::stats(&self.ring.jitter, self.ring.jitter_len),
         }
     }
 
@@ -504,10 +533,10 @@ impl FrameComposer {
             self.last_flushed_frame = self.frames;
             self.last_flushed_presented = self.presented_frames;
         }
-        let trigger = std::env::var("SOLION_CAPTURE_TRIGGER")
-            .unwrap_or_else(|_| DEFAULT_CAPTURE_TRIGGER.to_string());
-        if !trigger.is_empty() && trigger != "0" && Path::new(&trigger).exists() {
-            if let Ok(target) = std::fs::read_to_string(&trigger) {
+        if let Some(ref trigger) = self.capture_trigger_path
+            && trigger.exists()
+        {
+            if let Ok(target) = std::fs::read_to_string(trigger) {
                 let dest = target.trim();
                 let out_path = if dest.is_empty() {
                     PathBuf::from("/tmp/solion-front.ppm")
@@ -518,7 +547,7 @@ impl FrameComposer {
                     tracing::warn!("front capture failed ({}): {e}", out_path.display());
                 }
             }
-            let _ = std::fs::remove_file(&trigger);
+            let _ = std::fs::remove_file(trigger);
         }
         self.last_stats_flush = Instant::now();
     }
@@ -543,11 +572,25 @@ impl FrameComposer {
                 self.vsync_waits = self.vsync_waits.saturating_add(1);
             }
             self.ring.push(t.render_us, t.present_us, t.vsync_wait_us);
+            if t.frame_interval_us > 0 && t.frame_interval_us < 100_000 {
+                let pmhz = self.surface.panel_milli_hz();
+                let ideal_us = if pmhz > 0 {
+                    1_000_000_000 / u64::from(pmhz)
+                } else {
+                    16_667
+                };
+                self.ring
+                    .push_jitter(t.frame_interval_us.abs_diff(ideal_us));
+            }
         } else {
             self.skipped_frames = self.skipped_frames.saturating_add(1);
         }
         record_telemetry(t);
-        self.maybe_flush_stats();
+        // Defer telemetry disk writes mid-motion to avoid I/O frame spikes; still flush at 3x interval.
+        let in_motion = t.frame_interval_us > 0 && t.frame_interval_us < 80_000;
+        if !in_motion || self.last_stats_flush.elapsed() >= self.stats_interval.saturating_mul(3) {
+            self.maybe_flush_stats();
+        }
     }
 
     /// Renders a frame via a user callback returning `(damage_region, reported_dirty_count, reported_bytes)`.

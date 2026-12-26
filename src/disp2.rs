@@ -233,6 +233,10 @@ pub trait DisplaySurface {
     fn handle_vsync_readable(&mut self) -> Option<u64> {
         None
     }
+    fn poll_vsync_edge(&mut self) -> (bool, Option<u64>) {
+        let p = self.handle_vsync_readable();
+        (true, p)
+    }
     fn dma_sync_errors(&self) -> u64 {
         0
     }
@@ -378,6 +382,7 @@ struct VsyncListener {
     last_ts: Option<u64>,
     period_ns: u64,
     milli_hz: u32,
+    consecutive_timeouts: u8,
     enabled: bool,
     supported: bool,
 }
@@ -392,6 +397,7 @@ impl VsyncListener {
             last_ts: None,
             period_ns: 0,
             milli_hz: 0,
+            consecutive_timeouts: 0,
             enabled: false,
             supported,
         }
@@ -419,12 +425,19 @@ impl VsyncListener {
         self.enabled = want;
         if !want {
             self.last_ts = None;
+            self.consecutive_timeouts = 0;
         }
     }
 
-    fn drain_readable(&mut self) -> Option<u64> {
-        let fd = self.fd.as_ref()?.as_raw_fd();
+    /// Drains pending netlink uevents. Returns `(saw_matching_vsync_edge, smoothed_period_ns)`.
+    /// Unrelated USB/battery/network uevents are safely discarded with `saw_edge = false`.
+    fn drain_readable(&mut self) -> (bool, Option<u64>) {
+        let Some(ref owned) = self.fd else {
+            return (false, None);
+        };
+        let fd = owned.as_raw_fd();
         let mut buf = [0u8; 2048];
+        let mut saw_edge = false;
         let mut updated = None;
         loop {
             let n = unsafe { libc::recv(fd, buf.as_mut_ptr().cast(), buf.len(), 0) };
@@ -432,6 +445,7 @@ impl VsyncListener {
                 break;
             }
             if let Some(ts) = parse_sunxi_vsync_uevent(&buf[..n as usize], self.screen_id) {
+                saw_edge = true;
                 if let Some(prev) = self.last_ts
                     && let Some(delta) = ts.checked_sub(prev)
                     && let Some(p_ns) = normalize_vsync_delta_ns(delta)
@@ -448,24 +462,43 @@ impl VsyncListener {
                 self.last_ts = Some(ts);
             }
         }
-        updated
+        (saw_edge, updated)
     }
 
-    fn wait_next_edge(&mut self, timeout_ms: i32) -> u64 {
-        let Some(ref owned) = self.fd else {
-            return 0;
+    /// Waits up to `max_wait` for a genuine `VSYNC<screen_id>` uevent, skipping unrelated packets.
+    fn wait_next_edge(&mut self, max_wait: Duration) -> (bool, u64) {
+        let Some(raw_fd) = self.fd.as_ref().map(|f| f.as_raw_fd()) else {
+            return (false, 0);
         };
         let t0 = Instant::now();
-        let mut pfd = libc::pollfd {
-            fd: owned.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms.clamp(1, 25)) };
-        if rc > 0 && (pfd.revents & libc::POLLIN != 0) {
-            let _ = self.drain_readable();
+        let deadline = t0 + max_wait.min(Duration::from_millis(18));
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                return (false, t0.elapsed().as_micros().min(u64::MAX as u128) as u64);
+            }
+            let rem_ms = deadline
+                .saturating_duration_since(now)
+                .as_millis()
+                .clamp(1, 18) as i32;
+            let mut pfd = libc::pollfd {
+                fd: raw_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let rc = unsafe { libc::poll(&mut pfd, 1, rem_ms) };
+            if rc > 0 && (pfd.revents & libc::POLLIN != 0) {
+                let (saw, _) = self.drain_readable();
+                if saw {
+                    return (true, t0.elapsed().as_micros().min(u64::MAX as u128) as u64);
+                }
+                continue;
+            }
+            if rc < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            return (false, t0.elapsed().as_micros().min(u64::MAX as u128) as u64);
         }
-        t0.elapsed().as_micros().min(u64::MAX as u128) as u64
     }
 }
 
@@ -636,6 +669,7 @@ pub struct Disp2Display {
     vsync_mode: VsyncMode,
     vsync: VsyncListener,
     pending_latch: bool,
+    last_flip_at: Option<Instant>,
     last_vsync_wait_us: u64,
 }
 
@@ -714,6 +748,7 @@ impl Disp2Display {
             vsync_mode: c.vsync_mode,
             vsync,
             pending_latch: false,
+            last_flip_at: None,
             last_vsync_wait_us: 0,
         })
     }
@@ -760,8 +795,15 @@ impl DisplaySurface for Disp2Display {
         self.vsync.set_enabled(self.disp.as_raw_fd(), want);
     }
     fn handle_vsync_readable(&mut self) -> Option<u64> {
-        self.pending_latch = false;
-        self.vsync.drain_readable()
+        self.poll_vsync_edge().1
+    }
+    fn poll_vsync_edge(&mut self) -> (bool, Option<u64>) {
+        let (saw, period) = self.vsync.drain_readable();
+        if saw {
+            self.pending_latch = false;
+            self.vsync.consecutive_timeouts = 0;
+        }
+        (saw, period)
     }
     fn dma_sync_errors(&self) -> u64 {
         self.bufs[0].sync_errors() + self.bufs[1].sync_errors()
@@ -791,8 +833,42 @@ impl DisplaySurface for Disp2Display {
     fn begin_back_write(&mut self) -> io::Result<&mut [PixelArgb8888]> {
         if !self.back_cpu_active {
             if self.vsync.enabled && self.pending_latch {
-                self.last_vsync_wait_us = self.vsync.wait_next_edge(18);
-                self.pending_latch = false;
+                let (saw_now, _) = self.vsync.drain_readable();
+                if saw_now {
+                    self.pending_latch = false;
+                    self.vsync.consecutive_timeouts = 0;
+                    self.last_vsync_wait_us = 0;
+                } else {
+                    let period_ns = if self.vsync.period_ns > 0 {
+                        self.vsync.period_ns
+                    } else {
+                        17_100_000
+                    };
+                    let period = Duration::from_nanos(period_ns);
+                    let elapsed = self.last_flip_at.map_or(period, |t| t.elapsed());
+                    if elapsed >= period {
+                        self.pending_latch = false;
+                        self.last_vsync_wait_us = 0;
+                    } else {
+                        let rem = period.saturating_sub(elapsed);
+                        let (saw, wait_us) = self.vsync.wait_next_edge(rem);
+                        self.last_vsync_wait_us = wait_us;
+                        self.pending_latch = false;
+                        if saw {
+                            self.vsync.consecutive_timeouts = 0;
+                        } else {
+                            self.vsync.consecutive_timeouts =
+                                self.vsync.consecutive_timeouts.saturating_add(1);
+                            if self.vsync.consecutive_timeouts >= 3 {
+                                self.vsync.set_enabled(self.disp.as_raw_fd(), false);
+                                self.vsync.supported = false;
+                                tracing::warn!(
+                                    "Disp2 VSync uevents silent after 3 waits; disabling to avoid stalls"
+                                );
+                            }
+                        }
+                    }
+                }
             } else {
                 self.last_vsync_wait_us = 0;
             }
@@ -821,6 +897,7 @@ impl DisplaySurface for Disp2Display {
         }
         self.back ^= 1;
         self.flips += 1;
+        self.last_flip_at = Some(Instant::now());
         self.pending_latch = self.vsync.enabled;
         Ok(())
     }

@@ -11,7 +11,25 @@
 
 ---
 
-## v0.5.0 核心升级（面向 `.86` 现场实测问题 + 异步数据管道解耦）
+## v0.6.0 核心升级（五层防抖 + 流畅性全面提速 + 并发安全修复）
+
+### 1. 五层工业级防抖与滞回（零阻塞、零额外线程、空闲 `0.0/s` 唤醒）
+- **触控防抖与坐标死区**：默认抑制抬起后 `35 ms` / `12 px` 内的同点触点回弹（防止接触器/逆变器干扰造成误双击），异点点击与拖出半径立即生效；静止按住与双指滚动应用 `±2 px` 滞回死区，消除 ADC 微抖动。
+- **机械按键与鼠标键防抖**：对 GPIO 按键、USB 键盘与鼠标微动开关做 `20 ms` 内联零分配防抖，首沿零延迟响应，`8 ms` 超短脉冲经 `ppoll` 定时补发抬起，绝不卡键。
+- **`/dev/input` 热插拔防抖**：合并 `udev` 短时间内的 `IN_CREATE`/`IN_ATTRIB` 突发事件（默认 `50 ms` 静默期，上限 `250 ms`），只扫一次设备节点，避免权限未就绪导致的漏开。
+- **硬件 VSync 开关滞回**：`VsyncHysteresis` 忽略间隔 `> 60 ms` 的孤立 `500 ms` / `1 s` 业务与时钟刷新（空闲 `0` 次 VSync ioctl）；对 `30–60 fps` 跑马灯/动画连续锁定开启，静止 `150 ms` 后一次性关闭，零开关抖动。
+- **异步数据管道与请求防抖**：`DataPipe` 新增基准锚定死区滞回（`publish_with_deadband`）与首尾防抖（`publish_throttled` / `DataHub::bind_pipe_debounced` / Go `PublishDebounced` / C-ABI `solion_pipe_publish_debounced`）；`AsyncFetcher` 新增静默期请求合并（`spawn_debounced` / `NewDebouncedAsyncFetcher`），快速切页或输搜索词只执行最后一次查询。
+
+### 2. 流畅性六维优化（消除拍频卡顿、伪 uevent 失锁、I/O 抖动与行级碎矩形）
+- **1-Euro 自适应亚像素触控滤波与 VSync 相位重采样（`TouchMotionFilter`）**：以无偏物理速度 + EMA 群延迟补偿消除 `100 Hz` 触控与 `58.6 Hz` LCD 之间的拍频锯齿（理想匀速滑动基准下 P95 步长误差从 `4.239 px` 降至 `< 0.001 px`），按下/抬起零延迟，可用 `SOLION_TOUCH_SMOOTH=0` 关闭。
+- **抗伪 uevent 硬件 VSync 锁存与相位栅格重锁**：`Disp2Display` 仅认匹配 `VSYNC<screen_id>=<ts>` 的事件，过滤无关 USB/电池 netlink 包；按剩余周期等待避免多等一帧，连续 3 次静默自动降级防卡死；`FramePacer` 在重帧超时后严格吸附回 VSync 相位栅格（`0 ns` 相位漂移）。
+- **脏区行带合并、ARM64 NEON SIMD 与原地滚动搬移**：`diff_copy_packed_bytes` 按最多 `2 px` 间隙合并成 `1–4` 个行带（不再每帧逐行调用 600 次 `add`）；`diff_copy_to_surface` 增加 8 像素首尾快跳过；为 `aarch64` 补齐 NEON 混色与 RGBA/BGRA 差分比对；新增 `Canvas2d::scroll_rect_expose` 原地重叠安全搬移像素，仅重画新露出的窄条。
+- **运动期遥测 I/O 延后与帧抖动诊断**：`TelemetrySnapshot` 新增 `jitter_us`（`min/p50/p95/max`），`maybe_flush_stats()` 在连续运动期间延后磁盘写入（最长 3× 间隔兜底），静止后立刻落盘。
+- **`Mygo` 事件循环 60Hz 帧率合并**：`RunLegacyTester` / `RunPointTester` 立即接收全部 `120–250 Hz` 触控位移不丢像素，并按 `60 Hz` 节拍合并提交渲染，退出前补刷最后一帧；同步修复 `solion_inject_touch_test` 跨 goroutine 并发注入的竞态隐患（改为互斥队列 + `eventfd` 唤醒）。
+
+---
+
+## v0.5.0 核心能力（面向 `.86` 现场实测问题 + 异步数据管道解耦）
 
 ### 1. 硬件影子保护与按需垂直同步（防撕裂 + 空闲 `0%` CPU）
 - **原子图层提交**：全志 Disp2 每次切换图层均由 `DISP_SHADOW_PROTECT`（`0x0D`）RAII 锁保护。
@@ -124,19 +142,21 @@ return solion.RunPointTester[ui.Point](ctx, eng, tester, solion.LoopOptions{
 
 > 全志 T113 `.86` 实体板端上机实测尚未执行（`NOT_RUN`）；本仓保持与 `ntbms_t113` 严格隔离，未对后者做任何修改。
 
-| 指标项 | 旧基准 | `solion v0.4.0` | `solion v0.5.0` |
+| 指标项 | 旧基准 | `solion v0.5.0` | `solion v0.6.0` |
 | --- | --- | --- | --- |
 | 默认像素缓冲堆内存（`1024×600`） | `2,400.0 KB` | `0.0 KB` | **`0.0 KB`** |
 | 空闲期每秒定时唤醒 | `62.5 次/秒` | `0.0 次/秒` | **`0.0 次/秒`** |
-| 60 FPS 调度精度（10 万帧抖动） | `58.82 FPS` | `60.00 FPS`（`0 ns`） | **`60.00 FPS`（`0 ns` + 支持锁定 `58.6 Hz`）** |
-| 256 字形贴图 `glyph_256_blit` | `226.8 us` | `66.9 us` | **`64.5 us`（`3.52x`）** |
-| 无关输入门控跳过 `unnecessary_render_skip` | `2,083.8 us` | `12.36 us` | **`11.98 us`（`174x`）** |
-| Tab 0 局部进度条更新 `partial_bar_us` | `2,083.8 us` | `55.5 us` | **`53.4 us`（`39.0x`）** |
-| 24 行 BMS 页整帧 / 局部状态灯 | `1,181.0 us` | `750.0 / 43.0 us` | **`728.9 / 42.1 us`（`1.62x / 28.1x`）** |
-| 通用 `Canvas2d` 整屏重绘 | — | `522.7 us` | **`524.9 us`** |
-| Mygo `240×40` 局部 HUD（RGBA / BGRA） | — | `6.1 / 6.0 us` | **`6.2 / 6.0 us`** |
-| `DataPipe` 无锁 publish + poll 延迟 | — | — | **`55.0 ns`** |
-| Rust / Go（`SOLION_REQUIRE_NATIVE=1`）测试 | — | `17/17` / `3/3` | **`23/23` / `4/4`（`0.140s`）** |
+| 60 FPS 调度精度（10 万帧抖动） | `58.82 FPS` | `60.00 FPS`（`0 ns`） | **`60.00 FPS`（`0 ns` + 重帧吸附 VSync 栅格）** |
+| `100 Hz -> 58.6 Hz` 匀速滑动拍频误差（P95） | `4.239 px` | — | **`< 0.001 px`（合成匀速模型实测 `0.000 px`）** |
+| 256 字形贴图 `glyph_256_blit` | `230.1 us` | `64.5 us` | **`66.9 us`（`3.44x`）** |
+| 无关输入门控跳过 `unnecessary_render_skip` | `2,117.6 us` | `11.98 us` | **`11.90 us`（`178x`）** |
+| Slint `1024×600` 整帧 / 局部进度条 | `2,117.6 us` | `1,922.0 / 53.4 us` | **`1,830.8 / 53.5 us`** |
+| 24 行 BMS 页整帧 / 局部状态灯 | `1,196.9 us` | `728.9 / 42.1 us` | **`732.6 / 41.4 us`（`1.63x / 28.9x`）** |
+| 通用 `Canvas2d` 整屏重绘 | — | `524.9 us` | **`530.8 us`** |
+| Mygo `240×40` 局部 HUD（RGBA / BGRA） | — | `6.2 / 6.0 us` | **`5.7 / 5.3 us`** |
+| `Canvas2d` `976×434` 滚动搬移（vs 9 行矩形重绘） | `151.2 us` | — | **`131.0 us`（`1.15x`；重文字/渐变页收益更高）** |
+| `DataPipe` 无锁 publish + poll 延迟 | — | `55.0 ns` | **`78.0 ns`** |
+| Rust / Go（`SOLION_REQUIRE_NATIVE=1`）测试 | — | `23/23` / `4/4` | **`34/34`（28 unit + 6 int）/ `6/6`（`0.455s`）** |
 
 ---
 
@@ -152,6 +172,12 @@ return solion.RunPointTester[ui.Point](ctx, eng, tester, solion.LoopOptions{
 | `SOLION_BACKEND_NO_FB0` | `0` | 设为 `1`/`true` 禁止 `auto` 回退 `/dev/fb0` |
 | `SOLION_PRESENT_MODE` | `direct` | `direct`（`DirectDmaBuf`）或 `shadow`（`ShadowDirty`） |
 | `SOLION_ROTATION` | `0` | `0` / `90` / `180` / `270`，联动画面与触摸坐标 |
+| `SOLION_TOUCH_DEBOUNCE_MS` | `35` | 触控抬起后同点回弹防抖窗口（毫秒，`0` 关闭） |
+| `SOLION_TOUCH_BOUNCE_PX` | `12` | 触控同点回弹判定半径（物理像素） |
+| `SOLION_TOUCH_JITTER_PX` | `2` | 触控静止与双指滚动滞回死区（物理像素） |
+| `SOLION_KEY_DEBOUNCE_MS` | `20` | GPIO/USB 按键与鼠标微动开关防抖窗口（毫秒，`0` 关闭） |
+| `SOLION_HOTPLUG_DEBOUNCE_MS` | `50` | `/dev/input` `inotify` 热插拔合并静默期（毫秒，`0` 关闭） |
+| `SOLION_TOUCH_SMOOTH` | `1` | `1-Euro` 亚像素触控平滑与 VSync 相位重采样（`0`/`false` 关闭） |
 | `MYGO_NATIVE_SOLION` / `SOLION_REQUIRE_NATIVE` | 自动 / `0` | 指定 `libsolion.{so,dylib}` 路径与强制原生加载 |
 
 ## 开源协议
