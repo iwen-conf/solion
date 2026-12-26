@@ -1,0 +1,27 @@
+[package]
+name = "solion"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+description = "Sunxi Disp2 + ION DMA-BUF platform backend for Slint with CPUI-style SWAR pixel blending (zero linuxfb)"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/iwen-conf/solion"
+readme = "README.md"
+keywords = ["slint", "sunxi", "allwinner", "t113", "embedded"]
+categories = ["embedded", "gui", "rendering"]
+
+[dependencies]
+bytemuck = { version = "1.25.2", features = ["derive"] }
+i-slint-core = { version = "=1.19.1", features = ["std"] }
+i-slint-renderer-software = { version = "=1.19.1", features = ["std", "path"] }
+libc = "0.2"
+memmap2 = "0.9"
+thiserror = "2"
+tracing = "0.1"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Matches Slint 1.19.1's fontique 0.12.0; enables runtime dlopen so musl cross-builds need no pkg-config/libfontconfig-dev.
+fontique = { version = "0.12.0", default-features = false, features = ["std", "system", "fontconfig-dlopen"] }
+
+[dev-dependencies]
+slint = { version = "=1.19.1", default-features = false, features = ["compat-1-2", "std", "renderer-software"] }
