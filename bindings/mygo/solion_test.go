@@ -331,3 +331,92 @@ func TestLegacyAndPointAdaptersWithTouchInjection(t *testing.T) {
 		t.Fatalf("unexpected point tester counts: down=%d move=%d up=%d", ptTester.downs, ptTester.moves, ptTester.ups)
 	}
 }
+
+// TestAsyncDataPipeFetcherStatsAndCapture 验证异步数据管道、去重、门控、作废旧请求与现场快照导出
+func TestAsyncDataPipeFetcherStatsAndCapture(t *testing.T) {
+	var wakes int
+	pipe := NewDataPipe[int](0, func() { wakes++ }, func(a, b int) bool { return a == b })
+	for i := 1; i <= 50; i++ {
+		pipe.Publish(i)
+	}
+	if v, ok := pipe.Poll(); !ok || v != 50 {
+		t.Fatalf("expected coalesced 50, got v=%d ok=%v", v, ok)
+	}
+	before := wakes
+	if pipe.PublishIfChanged(50) {
+		t.Fatalf("expected equal value dedup")
+	}
+	if wakes != before {
+		t.Fatalf("dedup must not wake: before=%d after=%d", before, wakes)
+	}
+	pipe.SetActive(false)
+	pipe.PublishIfChanged(77)
+	if wakes != before {
+		t.Fatalf("hidden page must not wake")
+	}
+	pipe.SetActive(true)
+	if wakes != before+1 {
+		t.Fatalf("reactivating unseen page must wake once")
+	}
+
+	gate := make(chan struct{})
+	fetcher := NewAsyncFetcher[int, int](nil, func(page int) int {
+		if page == 1 {
+			<-gate
+		}
+		return page * 10
+	})
+	defer fetcher.Close()
+	fetcher.Request(1)
+	time.Sleep(10 * time.Millisecond)
+	fetcher.Request(2)
+	id3 := fetcher.Request(3)
+	close(gate)
+	deadline := time.Now().Add(time.Second)
+	var last AsyncResult[int]
+	for time.Now().Before(deadline) {
+		if res, ok := fetcher.Results.Poll(); ok {
+			last = res
+			if res.RequestID == id3 {
+				break
+			}
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	if !last.Valid || last.RequestID != id3 || last.Payload != 30 {
+		t.Fatalf("expected latest request %d=>30, got %+v", id3, last)
+	}
+
+	reqNative := os.Getenv("SOLION_REQUIRE_NATIVE") == "1"
+	eng, err := Open(Config{
+		Backend:       BackendHeadless,
+		Width:         32,
+		Height:        16,
+		RequireNative: reqNative,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = eng.Close() }()
+	img := image.NewRGBA(image.Rect(0, 0, 32, 16))
+	img.SetRGBA(1, 2, color.RGBA{R: 0xaa, G: 0x55, B: 0x11, A: 0xff})
+	if _, err := eng.PresentImage(img); err != nil {
+		t.Fatalf("PresentImage: %v", err)
+	}
+	tmpDir := t.TempDir()
+	statsPath := filepath.Join(tmpDir, "stats.json")
+	ppmPath := filepath.Join(tmpDir, "front.ppm")
+	if err := eng.WriteStatsJSON(statsPath); err != nil {
+		t.Fatalf("WriteStatsJSON: %v", err)
+	}
+	if err := eng.CaptureFrontPPM(ppmPath); err != nil {
+		t.Fatalf("CaptureFrontPPM: %v", err)
+	}
+	if info, err := os.Stat(statsPath); err != nil || info.Size() == 0 {
+		t.Fatalf("invalid stats.json: err=%v", err)
+	}
+	ppm, err := os.ReadFile(ppmPath)
+	if err != nil || len(ppm) < 32*16*3 {
+		t.Fatalf("invalid front.ppm: len=%d err=%v", len(ppm), err)
+	}
+}

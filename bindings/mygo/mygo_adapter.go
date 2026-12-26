@@ -44,6 +44,7 @@ type LoopOptions struct {
 	TouchSlop   float32
 	DirectDrag  bool
 	MaxIdleTick time.Duration
+	DrainPipes  func() bool
 	OnTelemetry func(Telemetry)
 }
 
@@ -178,6 +179,9 @@ func RunLegacyTester(ctx context.Context, eng *Engine, tester LegacyTester, opts
 			return nil
 		}
 		dirty := false
+		if opts.DrainPipes != nil && opts.DrainPipes() {
+			dirty = true
+		}
 		for _, ev := range evs {
 			if ev.Source == SourceTouch || ev.Kind == EventPointerScrolled {
 				if handleLegacyTouch(ev, tester, &pan, opts) {
@@ -258,6 +262,9 @@ func RunPointTester[P ~struct{ X, Y float32 }](ctx context.Context, eng *Engine,
 			return nil
 		}
 		dirty := false
+		if opts.DrainPipes != nil && opts.DrainPipes() {
+			dirty = true
+		}
 		for _, ev := range evs {
 			pt := P{X: ev.X, Y: ev.Y}
 			if ev.Source == SourceTouch {

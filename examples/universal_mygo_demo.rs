@@ -98,9 +98,21 @@ fn main() {
         iters,
     );
 
+    let (mut pipe_tx, mut pipe_rx) = solion::data_pipe(0u64, None);
+    let mut seq = 0u64;
+    let pipe_poll_ns = median_us(
+        || {
+            seq = seq.wrapping_add(1);
+            pipe_tx.publish(seq);
+            std::hint::black_box(pipe_rx.poll());
+        },
+        iters.max(200),
+    ) * 1000.0;
+
     println!("universal_mygo_demo (1024x600, DirectDmaBuf, zero-Slint):");
     println!("  canvas2d_full_us      : {full_cv_us:.1}");
     println!("  mygo_rgba_skip_us     : {skip_rgba_us:.1}");
     println!("  mygo_rgba_hud_diff_us : {partial_rgba_us:.1}");
     println!("  mygo_bgra_hud_diff_us : {partial_bgra_us:.1}");
+    println!("  datapipe_pub_poll_ns  : {pipe_poll_ns:.1}");
 }

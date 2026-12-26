@@ -23,6 +23,31 @@ impl FramePacer {
         }
     }
 
+    /// Dynamically locks the pacer period to the real hardware panel refresh (e.g. 58.6 Hz).
+    pub fn set_period_ns(&mut self, period_ns: u64) {
+        let clamped = period_ns.clamp(4_000_000, 100_000_000);
+        if clamped != self.period_ns {
+            self.fps = 1;
+            self.period_ns = clamped;
+            self.rem_step = 0;
+            self.rem_acc = 0;
+        }
+    }
+
+    pub fn period_ns(&self) -> u64 {
+        self.period_ns
+    }
+
+    /// Aligns the next frame deadline to an observed hardware VSync edge.
+    pub fn on_vsync_signal(&mut self, now_ns: u64, measured_period_ns: Option<u64>) {
+        if let Some(p) = measured_period_ns {
+            self.set_period_ns(p);
+        }
+        if self.pending {
+            self.next_ns = Some(now_ns);
+        }
+    }
+
     fn next_step(&mut self) -> u64 {
         self.rem_acc += self.rem_step;
         if self.rem_acc >= self.fps {
@@ -130,5 +155,19 @@ mod tests {
         pacer.on_rendered(exact + 45_000_000 + 1_000_000_000 / 60, false);
         assert_eq!(pacer.next_ns, None);
         assert_eq!(pacer.poll_timeout_ns(exact + 99, None), None);
+    }
+
+    #[test]
+    fn pacer_locks_to_58_6hz_hardware_vsync_period() {
+        let mut pacer = FramePacer::with_fps(60);
+        let period_58_6 = 17_064_846u64; // ~58.6 Hz T113 LCD panel on .86
+        pacer.mark_pending(true);
+        pacer.on_vsync_signal(1_000_000, Some(period_58_6));
+        assert_eq!(pacer.period_ns(), period_58_6);
+        assert!(pacer.should_render(1_000_000));
+        pacer.on_rendered(1_000_000, true);
+        assert_eq!(pacer.next_ns, Some(1_000_000 + period_58_6));
+        assert!(!pacer.should_render(1_000_000 + period_58_6 - 1));
+        assert!(pacer.should_render(1_000_000 + period_58_6));
     }
 }

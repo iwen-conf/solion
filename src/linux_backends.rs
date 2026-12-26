@@ -21,8 +21,21 @@ const DRM_IOCTL_MODE_MAP_DUMB: u32 = 0xc010_64b3;
 const DRM_IOCTL_MODE_DESTROY_DUMB: u32 = 0xc004_64b4;
 const DRM_IOCTL_MODE_ADDFB: u32 = 0xc01c_64ae;
 const DRM_IOCTL_MODE_RMFB: u32 = 0xc004_64af;
+const DRM_IOCTL_WAIT_VBLANK: u32 = 0xc018_643a;
 
 const FBIOGET_VSCREENINFO: u32 = 0x4600;
+const FBIO_WAITFORVSYNC: u32 = 0x4004_4620;
+
+#[repr(C)]
+#[derive(Default)]
+struct DrmWaitVblank {
+    request_type: u32,
+    request_seq: u32,
+    request_signal: u64,
+    reply_sec: u32,
+    reply_usec: u32,
+    reply_seq: u32,
+}
 const FBIOGET_FSCREENINFO: u32 = 0x4602;
 const FBIOPAN_DISPLAY: u32 = 0x4606;
 
@@ -381,6 +394,28 @@ impl DisplaySurface for DrmDumbDisplay {
     fn flip_count(&self) -> u64 {
         self.flips
     }
+    fn front_pixels(&self) -> Option<Vec<u32>> {
+        let front = &self.bufs[self.back ^ 1];
+        let (w, h, s) = (self.width as usize, self.height as usize, self.stride_px);
+        let src = unsafe {
+            std::slice::from_raw_parts(front.mmap.as_ptr().cast::<PixelArgb8888>(), s * h)
+        };
+        let mut out = Vec::with_capacity(w * h);
+        for y in 0..h {
+            out.extend(src[y * s..y * s + w].iter().map(|p| p.0));
+        }
+        Some(out)
+    }
+    fn set_vsync_active(&mut self, active: bool) {
+        if active {
+            let mut vbl = DrmWaitVblank {
+                request_type: 1, // _DRM_VBLANK_RELATIVE
+                request_seq: 1,
+                ..Default::default()
+            };
+            let _ = unsafe { ioctl_retry(self.file.as_raw_fd(), DRM_IOCTL_WAIT_VBLANK, &mut vbl) };
+        }
+    }
     fn abort_back_write(&mut self) {}
     fn begin_back_write(&mut self) -> io::Result<&mut [PixelArgb8888]> {
         Ok(self.bufs[self.back].px())
@@ -670,6 +705,32 @@ impl DisplaySurface for LinuxFbFallbackDisplay {
     }
     fn flip_count(&self) -> u64 {
         self.flips
+    }
+    fn front_pixels(&self) -> Option<Vec<u32>> {
+        if self.double_paged {
+            let s = self.line_bytes / 4;
+            let (w, h) = (self.width as usize, self.height as usize);
+            let f_off = self.page_offset(self.back ^ 1);
+            let src = unsafe {
+                std::slice::from_raw_parts(
+                    self.mmap.as_ptr().add(f_off).cast::<PixelArgb8888>(),
+                    s * h,
+                )
+            };
+            let mut out = Vec::with_capacity(w * h);
+            for y in 0..h {
+                out.extend(src[y * s..y * s + w].iter().map(|p| p.0));
+            }
+            Some(out)
+        } else {
+            Some(self.shadow.iter().map(|p| p.0).collect())
+        }
+    }
+    fn set_vsync_active(&mut self, active: bool) {
+        if active && self.double_paged {
+            let mut dummy: u32 = 0;
+            let _ = unsafe { ioctl_retry(self.file.as_raw_fd(), FBIO_WAITFORVSYNC, &mut dummy) };
+        }
     }
     fn abort_back_write(&mut self) {}
 

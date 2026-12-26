@@ -4,16 +4,19 @@
 use std::cell::RefCell;
 use std::ffi::CString;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::Path;
 use std::ptr;
+use std::sync::Mutex;
 
 use crate::damage::Rect;
-use crate::disp2::DisplayBackend;
+use crate::disp2::{DisplayBackend, VsyncMode};
 use crate::input::{InputEvent, KeyCode, PointerButton, PointerSource, RawInputEvent};
+use crate::pipeline::{PipeReader, PipeWriter, data_pipe};
 use crate::pixel::Rotation;
 use crate::platform::{SolionConfig, SolionRunner};
 use crate::window::{FrameTelemetry, PresentMode};
 
-pub const SOLION_ABI_VERSION: u32 = 1;
+pub const SOLION_ABI_VERSION: u32 = 2;
 
 /// ANSI C header reference matching all exported `solion_*` symbols (no separate `.h` file needed).
 pub const C_HEADER: &str = r#"#ifndef SOLION_H
@@ -24,9 +27,10 @@ pub const C_HEADER: &str = r#"#ifndef SOLION_H
 extern "C" {
 #endif
 
-#define SOLION_ABI_VERSION 1u
+#define SOLION_ABI_VERSION 2u
 
 typedef struct SolionHandle SolionHandle;
+typedef struct SolionBytePipe SolionBytePipe;
 
 typedef struct SolionCConfig {
     uint32_t backend;       /* 0=auto, 1=disp2, 2=drm, 3=fbdev, 4=headless */
@@ -39,6 +43,8 @@ typedef struct SolionCConfig {
     uint8_t  swap_xy;
     uint8_t  invert_x;
     uint8_t  invert_y;
+    uint8_t  vsync_mode;    /* 0=auto (demand-gated), 1=on, 2=off */
+    uint8_t  reserved[3];
 } SolionCConfig;
 
 typedef struct SolionCRect {
@@ -59,6 +65,8 @@ typedef struct SolionCTelemetry {
     uint64_t render_us;
     uint64_t present_us;
     uint64_t dirty_bytes;
+    uint64_t vsync_wait_us;
+    uint64_t dma_sync_errors;
     uint32_t dirty_rects;
     uint8_t  presented;
     uint8_t  mode;
@@ -78,6 +86,13 @@ int32_t solion_present_rgba(SolionHandle *h, const uint8_t *rgba, size_t rgba_le
 int32_t solion_present_bgra(SolionHandle *h, const uint8_t *bgra, size_t bgra_len, size_t byte_stride, uint32_t width, uint32_t height, const SolionCRect *damage, size_t damage_len, SolionCTelemetry *out_tel);
 int32_t solion_front_pixels_copy(const SolionHandle *h, uint32_t *out_argb, size_t cap_px);
 uint64_t solion_flip_count(const SolionHandle *h);
+int32_t solion_write_stats_json(const SolionHandle *h, const uint8_t *path_utf8, size_t path_len);
+int32_t solion_capture_front_ppm(const SolionHandle *h, const uint8_t *path_utf8, size_t path_len);
+SolionBytePipe *solion_pipe_create(const SolionHandle *h);
+void solion_pipe_destroy(SolionBytePipe *pipe);
+int32_t solion_pipe_publish(SolionBytePipe *pipe, const uint8_t *data, size_t len, uint8_t dedup);
+void solion_pipe_set_active(SolionBytePipe *pipe, uint8_t active);
+int32_t solion_pipe_poll(SolionBytePipe *pipe, uint8_t *out_buf, size_t cap);
 int32_t solion_inject_touch_test(SolionHandle *h, uint8_t phase, int32_t raw_x, int32_t raw_y);
 size_t solion_last_error(uint8_t *out_buf, size_t cap);
 
@@ -112,6 +127,8 @@ pub struct SolionCConfig {
     pub swap_xy: u8,
     pub invert_x: u8,
     pub invert_y: u8,
+    pub vsync_mode: u8,
+    pub reserved: [u8; 3],
 }
 
 #[repr(C)]
@@ -144,6 +161,8 @@ pub struct SolionCTelemetry {
     pub render_us: u64,
     pub present_us: u64,
     pub dirty_bytes: u64,
+    pub vsync_wait_us: u64,
+    pub dma_sync_errors: u64,
     pub dirty_rects: u32,
     pub presented: u8,
     pub mode: u8,
@@ -156,6 +175,12 @@ pub struct SolionHandle {
     damage_scratch: Vec<Rect>,
     virtual_touch: Option<usize>,
     backend_cstr: CString,
+}
+
+/// Independent thread-safe byte triple-buffer pipe wired to a [`SolionHandle`]'s coalescing waker.
+pub struct SolionBytePipe {
+    tx: Mutex<PipeWriter<Vec<u8>>>,
+    rx: Mutex<PipeReader<Vec<u8>>>,
 }
 
 fn encode_key(k: KeyCode) -> u32 {
@@ -266,6 +291,8 @@ fn encode_tel(t: FrameTelemetry) -> SolionCTelemetry {
         render_us: t.render_us,
         present_us: t.present_us,
         dirty_bytes: t.dirty_bytes as u64,
+        vsync_wait_us: t.vsync_wait_us,
+        dma_sync_errors: t.dma_sync_errors,
         dirty_rects: t.dirty_rects as u32,
         presented: u8::from(t.presented),
         mode: u8::from(t.mode == PresentMode::ShadowDirty),
@@ -315,6 +342,11 @@ pub unsafe extern "C" fn solion_open(cfg: *const SolionCConfig) -> *mut SolionHa
                 PresentMode::ShadowDirty
             } else {
                 PresentMode::DirectDmaBuf
+            };
+            sc.vsync_mode = match c.vsync_mode {
+                1 => VsyncMode::On,
+                2 => VsyncMode::Off,
+                _ => VsyncMode::Auto,
             };
             sc.rotation = Rotation::from_degrees(c.rotation_deg as u16);
             if c.target_fps > 0 {
@@ -465,7 +497,7 @@ pub unsafe extern "C" fn solion_poll_events(
     })
 }
 
-/// Waits via `ppoll` until input, wake, or `next_timer_ns` (`< 0` = infinite), then drains events.
+/// Waits via `ppoll` until input, wake, VSync, or `next_timer_ns` (`< 0` = infinite), then drains events.
 ///
 /// # Safety
 /// `h` must be valid; if `cap > 0`, `out_events` must point to `cap` writable elements.
@@ -652,6 +684,186 @@ pub unsafe extern "C" fn solion_flip_count(h: *const SolionHandle) -> u64 {
         return 0;
     }
     unsafe { (*h).runner.composer.flip_count() }
+}
+
+/// Writes rolling P50/P95/Max telemetry JSON atomically to `path_utf8`.
+///
+/// # Safety
+/// `h` must be valid; `path_utf8` must point to `path_len` readable UTF-8 bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn solion_write_stats_json(
+    h: *const SolionHandle,
+    path_utf8: *const u8,
+    path_len: usize,
+) -> i32 {
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        if h.is_null() || path_utf8.is_null() || path_len == 0 {
+            set_last_error("null handle or empty path");
+            return -1;
+        }
+        let handle = unsafe { &*h };
+        let bytes = unsafe { core::slice::from_raw_parts(path_utf8, path_len) };
+        let Ok(path) = core::str::from_utf8(bytes) else {
+            set_last_error("invalid utf-8 path");
+            return -1;
+        };
+        match handle.runner.composer.write_stats_json(Path::new(path)) {
+            Ok(()) => 0,
+            Err(e) => {
+                set_last_error(e.to_string());
+                -1
+            }
+        }
+    }));
+    res.unwrap_or(-1)
+}
+
+/// Captures the active front buffer (after `DMA_SYNC_READ` on Disp2) as a PPM image.
+///
+/// # Safety
+/// `h` must be valid; `path_utf8` must point to `path_len` readable UTF-8 bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn solion_capture_front_ppm(
+    h: *const SolionHandle,
+    path_utf8: *const u8,
+    path_len: usize,
+) -> i32 {
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        if h.is_null() || path_utf8.is_null() || path_len == 0 {
+            set_last_error("null handle or empty path");
+            return -1;
+        }
+        let handle = unsafe { &*h };
+        let bytes = unsafe { core::slice::from_raw_parts(path_utf8, path_len) };
+        let Ok(path) = core::str::from_utf8(bytes) else {
+            set_last_error("invalid utf-8 path");
+            return -1;
+        };
+        match handle.runner.composer.capture_front_ppm(Path::new(path)) {
+            Ok(()) => 0,
+            Err(e) => {
+                set_last_error(e.to_string());
+                -1
+            }
+        }
+    }));
+    res.unwrap_or(-1)
+}
+
+/// Creates an independent thread-safe byte triple-buffer pipe wired to `h`'s coalescing waker.
+///
+/// # Safety
+/// `h` must be null (detached pipe) or a valid live [`SolionHandle`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn solion_pipe_create(h: *const SolionHandle) -> *mut SolionBytePipe {
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        let waker = if h.is_null() {
+            None
+        } else {
+            Some(unsafe { (*h).runner.coalescing_waker() })
+        };
+        let (tx, rx) = data_pipe(Vec::<u8>::new(), waker);
+        Box::into_raw(Box::new(SolionBytePipe {
+            tx: Mutex::new(tx),
+            rx: Mutex::new(rx),
+        }))
+    }));
+    res.unwrap_or(ptr::null_mut())
+}
+
+/// Destroys a pipe returned by [`solion_pipe_create`].
+///
+/// # Safety
+/// `pipe` must be null or a live pointer returned by [`solion_pipe_create`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn solion_pipe_destroy(pipe: *mut SolionBytePipe) {
+    if !pipe.is_null() {
+        let _ = catch_unwind(AssertUnwindSafe(|| unsafe { drop(Box::from_raw(pipe)) }));
+    }
+}
+
+/// Publishes bytes into `pipe` (`dedup != 0` skips equal payloads). Returns `1`=sent, `0`=dedup, `-1`=err.
+///
+/// # Safety
+/// `pipe` must be valid; if `len > 0`, `data` must point to `len` readable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn solion_pipe_publish(
+    pipe: *mut SolionBytePipe,
+    data: *const u8,
+    len: usize,
+    dedup: u8,
+) -> i32 {
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        if pipe.is_null() || (len > 0 && data.is_null()) {
+            set_last_error("null pipe or data pointer");
+            return -1;
+        }
+        let payload = if len == 0 {
+            Vec::new()
+        } else {
+            unsafe { core::slice::from_raw_parts(data, len) }.to_vec()
+        };
+        let Ok(mut tx) = (unsafe { (*pipe).tx.lock() }) else {
+            set_last_error("pipe writer mutex poisoned");
+            return -1;
+        };
+        if dedup != 0 {
+            i32::from(tx.publish_if_changed(payload))
+        } else {
+            let _ = tx.publish(payload);
+            1
+        }
+    }));
+    res.unwrap_or(-1)
+}
+
+/// Enables or suppresses UI wakeups for `pipe` (e.g. off-screen page gating).
+///
+/// # Safety
+/// `pipe` must be null or a valid live [`SolionBytePipe`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn solion_pipe_set_active(pipe: *mut SolionBytePipe, active: u8) {
+    if !pipe.is_null() {
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            if let Ok(rx) = unsafe { (*pipe).rx.lock() } {
+                rx.set_active(active != 0);
+            }
+        }));
+    }
+}
+
+/// Wait-free polls `pipe` into `out_buf`. Returns copied byte length, `0` if unchanged, or `-1`.
+///
+/// # Safety
+/// `pipe` must be valid; if `cap > 0`, `out_buf` must point to `cap` writable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn solion_pipe_poll(
+    pipe: *mut SolionBytePipe,
+    out_buf: *mut u8,
+    cap: usize,
+) -> i32 {
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        if pipe.is_null() {
+            set_last_error("null pipe");
+            return -1;
+        }
+        let Ok(mut rx) = (unsafe { (*pipe).rx.lock() }) else {
+            set_last_error("pipe reader mutex poisoned");
+            return -1;
+        };
+        let Some(data) = rx.poll() else {
+            return 0;
+        };
+        if data.len() > cap || data.len() > i32::MAX as usize {
+            set_last_error("output buffer too small for pipe payload");
+            return -1;
+        }
+        if !data.is_empty() && !out_buf.is_null() {
+            unsafe { ptr::copy_nonoverlapping(data.as_ptr(), out_buf, data.len()) };
+        }
+        data.len() as i32
+    }));
+    res.unwrap_or(-1)
 }
 
 /// Injects a synthetic multi-touch event (`phase`: `1=down, 2=move, 3=up`) through the real `evdev` parser.

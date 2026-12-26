@@ -137,6 +137,36 @@ fn rotated_synthetic_evdev_touch_emits_generic_events() {
     )));
 }
 
+#[test]
+fn telemetry_snapshot_stats_json_and_ppm_capture() {
+    let mut comp = FrameComposer::new(
+        Box::new(HeadlessDisplay::new(32, 16).expect("h")),
+        PresentMode::DirectDmaBuf,
+    );
+    let _ = comp
+        .render_canvas(None, |cv| {
+            cv.clear(PremulColor::opaque(0x11, 0x22, 0x33));
+            DamageRegion::full(32, 16)
+        })
+        .expect("render");
+    let snap = comp.telemetry_snapshot();
+    assert_eq!(snap.total_frames, 1);
+    assert_eq!(snap.presented_frames, 1);
+    assert_eq!(snap.flips, 1);
+    let json = snap.to_json();
+    assert!(json.contains("\"backend\":\"headless\"") && json.contains("\"p50\":"));
+
+    let dir = std::env::temp_dir();
+    let stats_p = dir.join("solion_unit_stats.json");
+    let ppm_p = dir.join("solion_unit_front.ppm");
+    comp.write_stats_json(&stats_p).expect("stats");
+    comp.capture_front_ppm(&ppm_p).expect("ppm");
+    let ppm = std::fs::read(&ppm_p).expect("read ppm");
+    assert!(ppm.starts_with(b"P6\n32 16\n255\n"));
+    let _ = std::fs::remove_file(&stats_p);
+    let _ = std::fs::remove_file(&ppm_p);
+}
+
 #[cfg(feature = "capi")]
 #[test]
 fn capi_lifecycle_rgba_bgra_and_touch_injection() {
@@ -153,6 +183,8 @@ fn capi_lifecycle_rgba_bgra_and_touch_injection() {
         swap_xy: 0,
         invert_x: 0,
         invert_y: 0,
+        vsync_mode: 0,
+        reserved: [0; 3],
     };
     unsafe {
         let h = solion_open(&cfg);
@@ -219,6 +251,16 @@ fn capi_lifecycle_rgba_bgra_and_touch_injection() {
                 .iter()
                 .any(|e| e.kind == 2 && e.source == 0)
         );
+
+        let pipe = solion_pipe_create(h);
+        assert!(!pipe.is_null());
+        let msg = b"bms:52.3V";
+        assert_eq!(solion_pipe_publish(pipe, msg.as_ptr(), msg.len(), 1), 1);
+        assert_eq!(solion_pipe_publish(pipe, msg.as_ptr(), msg.len(), 1), 0);
+        let mut out = [0u8; 32];
+        let pn = solion_pipe_poll(pipe, out.as_mut_ptr(), out.len());
+        assert_eq!(&out[..pn as usize], msg);
+        solion_pipe_destroy(pipe);
 
         assert_eq!(solion_request_quit(h), 0);
         solion_close(h);

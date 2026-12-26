@@ -1,11 +1,17 @@
 //! Allwinner Sunxi Disp2 (`/dev/disp`) + ION (`/dev/ion`) / Linux 5.6+ `dma-heap` display backend.
-//! Zero `/dev/fb0` when `/dev/disp` is present; 8-byte aligned `disp_layer_config2`; `EINTR` safe.
+//!
+//! Zero `/dev/fb0` when `/dev/disp` is present; 8-byte aligned `disp_layer_config2`;
+//! `DISP_SHADOW_PROTECT` atomic commits; demand-gated `DISP_VSYNC_EVENT_EN` + netlink VSync lock;
+//! bidirectional `DMA_SYNC_RW` / `DMA_SYNC_READ` coherency with balanced 1:1 access bracketing
+//! and non-fatal runtime error telemetry; live ION front-buffer readback; `EINTR` safe.
 
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use memmap2::{MmapMut, MmapOptions};
 
@@ -15,12 +21,22 @@ use crate::pixel::PixelArgb8888;
 
 const DISP_GET_W: u32 = 0x07;
 const DISP_GET_H: u32 = 0x08;
+const DISP_VSYNC_EVENT_EN: u32 = 0x0b;
+const DISP_SHADOW_PROTECT: u32 = 0x0d;
 const DISP_SET_CFG2: u32 = 0x49;
 const DISP_BT601_F: u32 = 0x104;
 const ION_ALLOC: u32 = 0xc018_4900;
 const ION_HEAP_QUERY: u32 = 0xc018_4908;
 const DMA_HEAP_ALLOC: u32 = 0xc018_4800;
 const DMA_SYNC: u32 = 0x4008_6200;
+
+const DMA_SYNC_READ: u64 = 1;
+const DMA_SYNC_RW: u64 = 3;
+const DMA_SYNC_START: u64 = 0;
+const DMA_SYNC_END: u64 = 4;
+
+const NETLINK_KOBJECT_UEVENT: libc::c_int = 15;
+const WARN_INTERVAL: Duration = Duration::from_secs(10);
 
 /// Display backend selection (`SOLION_BACKEND` / `SLINT_DISP2_BACKEND=auto|disp2|drm|fbdev|headless`).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -45,6 +61,31 @@ impl DisplayBackend {
             "drm" | "kms" => Self::Drm,
             "fbdev" | "fb0" | "linuxfb" => Self::LinuxFb,
             "headless" | "memory" => Self::Headless,
+            _ => Self::Auto,
+        }
+    }
+}
+
+/// Hardware VSync strategy (`SOLION_VSYNC=auto|on|off`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum VsyncMode {
+    /// Demand-gated: enabled only during active motion/animation; disabled when idle (`0%` vsync CPU).
+    #[default]
+    Auto,
+    /// Keep VSync enabled whenever supported by the display driver.
+    On,
+    /// Disable hardware VSync waiting (shadow-register protection still applies on Disp2).
+    Off,
+}
+
+impl VsyncMode {
+    pub fn from_env() -> Self {
+        let s = std::env::var("SOLION_VSYNC")
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        match s.as_str() {
+            "on" | "1" | "true" | "always" => Self::On,
+            "off" | "0" | "false" | "never" => Self::Off,
             _ => Self::Auto,
         }
     }
@@ -104,6 +145,7 @@ pub struct Disp2Config {
     pub channel: u32,
     pub layer_id: u32,
     pub zorder: u8,
+    pub vsync_mode: VsyncMode,
     pub disable_legacy_fb0_layer: Option<(u32, u32)>,
     pub size_override: Option<(u32, u32)>,
 }
@@ -137,6 +179,7 @@ impl Default for Disp2Config {
                 .or_else(|| env_u32("SLINT_DISP2_ZORDER"))
                 .unwrap_or(20)
                 .min(255) as u8,
+            vsync_mode: VsyncMode::from_env(),
             disable_legacy_fb0_layer: Some((1, 0)),
             size_override: env_size("SOLION_SIZE").or_else(|| env_size("SLINT_DISP2_SIZE")),
         }
@@ -182,6 +225,22 @@ pub trait DisplaySurface {
     }
     fn front_pixels(&self) -> Option<Vec<u32>> {
         None
+    }
+    fn vsync_fd(&self) -> Option<RawFd> {
+        None
+    }
+    fn set_vsync_active(&mut self, _active: bool) {}
+    fn handle_vsync_readable(&mut self) -> Option<u64> {
+        None
+    }
+    fn dma_sync_errors(&self) -> u64 {
+        0
+    }
+    fn last_vsync_wait_us(&self) -> u64 {
+        0
+    }
+    fn panel_milli_hz(&self) -> u32 {
+        0
     }
 }
 
@@ -247,10 +306,177 @@ pub fn open_display(
     }
 }
 
+/// Parses an Allwinner `kobject_uevent` payload like `VSYNC0=123456789012\0` for `screen_id`.
+pub fn parse_sunxi_vsync_uevent(buf: &[u8], screen_id: u32) -> Option<u64> {
+    let mut prefix = [0u8; 20];
+    let head = format!("VSYNC{screen_id}=");
+    let hbytes = head.as_bytes();
+    if hbytes.len() > prefix.len() {
+        return None;
+    }
+    prefix[..hbytes.len()].copy_from_slice(hbytes);
+    let pat = &prefix[..hbytes.len()];
+    for part in buf.split(|&b| b == 0 || b == b'\n') {
+        if let Some(rest) = part.strip_prefix(pat)
+            && let Ok(s) = core::str::from_utf8(rest)
+            && let Ok(ts) = s.trim().parse::<u64>()
+        {
+            return Some(ts);
+        }
+    }
+    None
+}
+
+fn normalize_vsync_delta_ns(delta: u64) -> Option<u64> {
+    if (4_000_000..=30_000_000).contains(&delta) {
+        Some(delta)
+    } else if (4_000..=30_000).contains(&delta) {
+        Some(delta.saturating_mul(1_000))
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn open_uevent_socket() -> Option<OwnedFd> {
+    let fd = unsafe {
+        libc::socket(
+            libc::AF_NETLINK,
+            libc::SOCK_DGRAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+            NETLINK_KOBJECT_UEVENT,
+        )
+    };
+    if fd < 0 {
+        return None;
+    }
+    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+    let mut addr: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
+    addr.nl_family = libc::AF_NETLINK as libc::sa_family_t;
+    addr.nl_pid = 0; // Let kernel assign unique port ID (safe if multiple processes listen).
+    addr.nl_groups = 1;
+    let rc = unsafe {
+        libc::bind(
+            owned.as_raw_fd(),
+            (&addr as *const libc::sockaddr_nl).cast(),
+            size_of::<libc::sockaddr_nl>() as libc::socklen_t,
+        )
+    };
+    if rc < 0 {
+        return None;
+    }
+    Some(owned)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn open_uevent_socket() -> Option<OwnedFd> {
+    None
+}
+
+struct VsyncListener {
+    fd: Option<OwnedFd>,
+    screen_id: u32,
+    last_ts: Option<u64>,
+    period_ns: u64,
+    milli_hz: u32,
+    enabled: bool,
+    supported: bool,
+}
+
+impl VsyncListener {
+    fn open(screen_id: u32) -> Self {
+        let fd = open_uevent_socket();
+        let supported = fd.is_some();
+        Self {
+            fd,
+            screen_id,
+            last_ts: None,
+            period_ns: 0,
+            milli_hz: 0,
+            enabled: false,
+            supported,
+        }
+    }
+
+    fn set_enabled(&mut self, disp_fd: RawFd, want: bool) {
+        if !self.supported || self.enabled == want {
+            return;
+        }
+        let mut args = [
+            self.screen_id as libc::c_ulong,
+            u64::from(want) as libc::c_ulong,
+            0,
+            0,
+        ];
+        let rc = unsafe { ioctl_retry(disp_fd, DISP_VSYNC_EVENT_EN, args.as_mut_ptr()) };
+        if rc < 0 {
+            let errno = io::Error::last_os_error().raw_os_error();
+            if matches!(errno, Some(libc::ENOTTY | libc::EINVAL | libc::ENOSYS)) {
+                self.supported = false;
+                tracing::info!("Disp2 DISP_VSYNC_EVENT_EN unsupported; using shadow protect only");
+            }
+            return;
+        }
+        self.enabled = want;
+        if !want {
+            self.last_ts = None;
+        }
+    }
+
+    fn drain_readable(&mut self) -> Option<u64> {
+        let fd = self.fd.as_ref()?.as_raw_fd();
+        let mut buf = [0u8; 2048];
+        let mut updated = None;
+        loop {
+            let n = unsafe { libc::recv(fd, buf.as_mut_ptr().cast(), buf.len(), 0) };
+            if n <= 0 {
+                break;
+            }
+            if let Some(ts) = parse_sunxi_vsync_uevent(&buf[..n as usize], self.screen_id) {
+                if let Some(prev) = self.last_ts
+                    && let Some(delta) = ts.checked_sub(prev)
+                    && let Some(p_ns) = normalize_vsync_delta_ns(delta)
+                {
+                    let smoothed = if self.period_ns == 0 {
+                        p_ns
+                    } else {
+                        (self.period_ns * 3 + p_ns) / 4
+                    };
+                    self.period_ns = smoothed;
+                    self.milli_hz = (1_000_000_000_000u64 / smoothed).min(u32::MAX as u64) as u32;
+                    updated = Some(smoothed);
+                }
+                self.last_ts = Some(ts);
+            }
+        }
+        updated
+    }
+
+    fn wait_next_edge(&mut self, timeout_ms: i32) -> u64 {
+        let Some(ref owned) = self.fd else {
+            return 0;
+        };
+        let t0 = Instant::now();
+        let mut pfd = libc::pollfd {
+            fd: owned.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms.clamp(1, 25)) };
+        if rc > 0 && (pfd.revents & libc::POLLIN != 0) {
+            let _ = self.drain_readable();
+        }
+        t0.elapsed().as_micros().min(u64::MAX as u128) as u64
+    }
+}
+
 struct IonBuffer {
     fd: OwnedFd,
     mmap: MmapMut,
     len: usize,
+    sync_supported: AtomicBool,
+    sync_errors: AtomicU64,
+    last_warn_ms: AtomicU64,
+    epoch: Instant,
 }
 
 impl IonBuffer {
@@ -263,7 +489,15 @@ impl IonBuffer {
                 "DMA-BUF align/size",
             ));
         }
-        Ok(Self { fd, mmap, len })
+        Ok(Self {
+            fd,
+            mmap,
+            len,
+            sync_supported: AtomicBool::new(true),
+            sync_errors: AtomicU64::new(0),
+            last_warn_ms: AtomicU64::new(0),
+            epoch: Instant::now(),
+        })
     }
 
     fn alloc_ion(ion_fd: RawFd, len: usize, heap_id: u32) -> io::Result<Self> {
@@ -286,7 +520,8 @@ impl IonBuffer {
         let bytes = len
             .checked_mul(4)
             .ok_or_else(|| err_in("dma-heap overflow"))?;
-        let pref = std::env::var("SLINT_ION_HEAP")
+        let pref = std::env::var("SOLION_ION_HEAP")
+            .or_else(|_| std::env::var("SLINT_ION_HEAP"))
             .unwrap_or_default()
             .to_ascii_lowercase();
         let names: &[&str] = match pref.as_str() {
@@ -319,11 +554,74 @@ impl IonBuffer {
         unsafe { std::slice::from_raw_parts_mut(self.mmap.as_mut_ptr().cast(), self.len) }
     }
 
-    fn sync(&self, start: bool) {
+    fn px_ref(&self) -> &[PixelArgb8888] {
+        unsafe { std::slice::from_raw_parts(self.mmap.as_ptr().cast(), self.len) }
+    }
+
+    fn sync_checked(&self, start: bool, dir_flags: u64, startup: bool) -> io::Result<()> {
+        if !self.sync_supported.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let phase = if start { DMA_SYNC_START } else { DMA_SYNC_END };
         let mut s = DmaBufSync {
-            flags: 2 | if start { 0 } else { 4 },
+            flags: dir_flags | phase,
         };
-        let _ = unsafe { ioctl_retry(self.fd.as_raw_fd(), DMA_SYNC, &mut s) };
+        if unsafe { ioctl_retry(self.fd.as_raw_fd(), DMA_SYNC, &mut s) } >= 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if startup
+            && matches!(
+                err.raw_os_error(),
+                Some(libc::ENOTTY | libc::EINVAL | libc::ENOSYS)
+            )
+        {
+            self.sync_supported.store(false, Ordering::Relaxed);
+            tracing::warn!("DMA_BUF_IOCTL_SYNC unsupported on this kernel ({err}); skipping sync");
+            return Ok(());
+        }
+        if startup {
+            return Err(err);
+        }
+        let count = self.sync_errors.fetch_add(1, Ordering::Relaxed) + 1;
+        let now_ms = self.epoch.elapsed().as_millis().min(u64::MAX as u128) as u64;
+        let prev = self.last_warn_ms.load(Ordering::Relaxed);
+        if count == 1 || now_ms.saturating_sub(prev) >= WARN_INTERVAL.as_millis() as u64 {
+            self.last_warn_ms.store(now_ms, Ordering::Relaxed);
+            tracing::warn!("DMA_BUF_IOCTL_SYNC failed (total={count}): {err}");
+        }
+        Ok(())
+    }
+
+    fn sync_errors(&self) -> u64 {
+        self.sync_errors.load(Ordering::Relaxed)
+    }
+}
+
+struct ShadowProtectGuard {
+    disp_fd: RawFd,
+    screen_id: u32,
+    active: bool,
+}
+
+impl ShadowProtectGuard {
+    fn lock(disp_fd: RawFd, screen_id: u32) -> Self {
+        let mut args = [screen_id as libc::c_ulong, 1, 0, 0];
+        let active = unsafe { ioctl_retry(disp_fd, DISP_SHADOW_PROTECT, args.as_mut_ptr()) } >= 0;
+        Self {
+            disp_fd,
+            screen_id,
+            active,
+        }
+    }
+}
+
+impl Drop for ShadowProtectGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let mut args = [self.screen_id as libc::c_ulong, 0, 0, 0];
+            let _ = unsafe { ioctl_retry(self.disp_fd, DISP_SHADOW_PROTECT, args.as_mut_ptr()) };
+        }
     }
 }
 
@@ -332,8 +630,13 @@ pub struct Disp2Display {
     disp: File,
     bufs: [IonBuffer; 2],
     back: usize,
+    back_cpu_active: bool,
     info: Disp2Info,
     flips: u64,
+    vsync_mode: VsyncMode,
+    vsync: VsyncListener,
+    pending_latch: bool,
+    last_vsync_wait_us: u64,
 }
 
 impl Disp2Display {
@@ -377,12 +680,17 @@ impl Disp2Display {
             (None, [b0, b1], hid, hname)
         };
         for b in &mut bufs {
-            b.sync(true);
+            b.sync_checked(true, DMA_SYNC_RW, true)?;
             b.px().fill(PixelArgb8888(0xff00_0000));
-            b.sync(false);
+            b.sync_checked(false, DMA_SYNC_RW, true)?;
         }
         if let Some((ch, lyr)) = c.disable_legacy_fb0_layer {
+            let _guard = ShadowProtectGuard::lock(disp.as_raw_fd(), c.screen_id);
             let _ = set_cfg(disp.as_raw_fd(), c.screen_id, ch, lyr, None);
+        }
+        let mut vsync = VsyncListener::open(c.screen_id);
+        if c.vsync_mode == VsyncMode::On {
+            vsync.set_enabled(disp.as_raw_fd(), true);
         }
         let info = Disp2Info {
             width: w,
@@ -400,8 +708,13 @@ impl Disp2Display {
             disp,
             bufs,
             back: 0,
+            back_cpu_active: false,
             info,
             flips: 0,
+            vsync_mode: c.vsync_mode,
+            vsync,
+            pending_latch: false,
+            last_vsync_wait_us: 0,
         })
     }
 
@@ -432,37 +745,94 @@ impl DisplaySurface for Disp2Display {
     fn disp2_info(&self) -> Option<&Disp2Info> {
         Some(&self.info)
     }
+    fn vsync_fd(&self) -> Option<RawFd> {
+        self.vsync
+            .enabled
+            .then(|| self.vsync.fd.as_ref().map(|f| f.as_raw_fd()))
+            .flatten()
+    }
+    fn set_vsync_active(&mut self, active: bool) {
+        let want = match self.vsync_mode {
+            VsyncMode::Off => false,
+            VsyncMode::On => true,
+            VsyncMode::Auto => active,
+        };
+        self.vsync.set_enabled(self.disp.as_raw_fd(), want);
+    }
+    fn handle_vsync_readable(&mut self) -> Option<u64> {
+        self.pending_latch = false;
+        self.vsync.drain_readable()
+    }
+    fn dma_sync_errors(&self) -> u64 {
+        self.bufs[0].sync_errors() + self.bufs[1].sync_errors()
+    }
+    fn last_vsync_wait_us(&self) -> u64 {
+        self.last_vsync_wait_us
+    }
+    fn panel_milli_hz(&self) -> u32 {
+        self.vsync.milli_hz
+    }
+
+    fn front_pixels(&self) -> Option<Vec<u32>> {
+        let front = &self.bufs[self.back ^ 1];
+        let _ = front.sync_checked(true, DMA_SYNC_READ, false);
+        let out = front.px_ref().iter().map(|p| p.0).collect();
+        let _ = front.sync_checked(false, DMA_SYNC_READ, false);
+        Some(out)
+    }
+
     fn abort_back_write(&mut self) {
-        self.bufs[self.back].sync(false);
+        if self.back_cpu_active {
+            let _ = self.bufs[self.back].sync_checked(false, DMA_SYNC_RW, false);
+            self.back_cpu_active = false;
+        }
     }
 
     fn begin_back_write(&mut self) -> io::Result<&mut [PixelArgb8888]> {
-        let b = &mut self.bufs[self.back];
-        b.sync(true);
-        Ok(b.px())
+        if !self.back_cpu_active {
+            if self.vsync.enabled && self.pending_latch {
+                self.last_vsync_wait_us = self.vsync.wait_next_edge(18);
+                self.pending_latch = false;
+            } else {
+                self.last_vsync_wait_us = 0;
+            }
+            let _ = self.bufs[self.back].sync_checked(true, DMA_SYNC_RW, false);
+            self.back_cpu_active = true;
+        }
+        Ok(self.bufs[self.back].px())
     }
 
     fn end_back_write_and_flip(&mut self) -> io::Result<()> {
-        let (b, i) = (&self.bufs[self.back], &self.info);
-        b.sync(false);
-        set_cfg(
-            self.disp.as_raw_fd(),
-            i.screen_id,
-            i.channel,
-            i.layer_id,
-            Some((i.zorder, i.width, i.height, b.fd.as_raw_fd())),
-        )?;
+        let i = &self.info;
+        if self.back_cpu_active {
+            let _ = self.bufs[self.back].sync_checked(false, DMA_SYNC_RW, false);
+            self.back_cpu_active = false;
+        }
+        let dma_fd = self.bufs[self.back].fd.as_raw_fd();
+        {
+            let _guard = ShadowProtectGuard::lock(self.disp.as_raw_fd(), i.screen_id);
+            set_cfg(
+                self.disp.as_raw_fd(),
+                i.screen_id,
+                i.channel,
+                i.layer_id,
+                Some((i.zorder, i.width, i.height, dma_fd)),
+            )?;
+        }
         self.back ^= 1;
         self.flips += 1;
+        self.pending_latch = self.vsync.enabled;
         Ok(())
     }
 
     fn mirror_back_to_other(&mut self) -> io::Result<()> {
         let [a, b] = &mut self.bufs;
         let (s, d) = if self.back == 0 { (&*a, b) } else { (&*b, a) };
-        d.sync(true);
+        let _ = s.sync_checked(true, DMA_SYNC_READ, false);
+        let _ = d.sync_checked(true, DMA_SYNC_RW, false);
         d.mmap.copy_from_slice(&s.mmap);
-        d.sync(false);
+        let _ = d.sync_checked(false, DMA_SYNC_RW, false);
+        let _ = s.sync_checked(false, DMA_SYNC_READ, false);
         Ok(())
     }
 
@@ -474,7 +844,9 @@ impl DisplaySurface for Disp2Display {
         let w = self.info.width as usize;
         let [a, b] = &mut self.bufs;
         let (front, back) = if self.back == 0 { (b, a) } else { (a, b) };
-        let bytes = region.copy_between_surfaces(front.px(), w, back.px(), w);
+        let _ = front.sync_checked(true, DMA_SYNC_READ, false);
+        let bytes = region.copy_between_surfaces(front.px_ref(), w, back.px(), w);
+        let _ = front.sync_checked(false, DMA_SYNC_READ, false);
         if let Some(p) = front_patch {
             damage::restore_patch(back.px(), w, p);
         }
@@ -484,7 +856,13 @@ impl DisplaySurface for Disp2Display {
 
 impl Drop for Disp2Display {
     fn drop(&mut self) {
+        if self.back_cpu_active {
+            let _ = self.bufs[self.back].sync_checked(false, DMA_SYNC_RW, false);
+            self.back_cpu_active = false;
+        }
+        self.vsync.set_enabled(self.disp.as_raw_fd(), false);
         let i = &self.info;
+        let _guard = ShadowProtectGuard::lock(self.disp.as_raw_fd(), i.screen_id);
         let _ = set_cfg(
             self.disp.as_raw_fd(),
             i.screen_id,
@@ -500,6 +878,7 @@ pub struct HeadlessDisplay {
     h: u32,
     bufs: [Vec<PixelArgb8888>; 2],
     back: usize,
+    back_cpu_active: bool,
     flips: u64,
     syncs: (u64, u64),
 }
@@ -522,6 +901,7 @@ impl HeadlessDisplay {
             h,
             bufs: [b0, b1],
             back: 0,
+            back_cpu_active: false,
             flips: 0,
             syncs: (0, 0),
         })
@@ -557,17 +937,26 @@ impl DisplaySurface for HeadlessDisplay {
         self.flips
     }
     fn abort_back_write(&mut self) {
-        self.syncs.1 += 1;
+        if self.back_cpu_active {
+            self.syncs.1 += 1;
+            self.back_cpu_active = false;
+        }
     }
     fn front_pixels(&self) -> Option<Vec<u32>> {
         Some(self.bufs[self.back ^ 1].iter().map(|p| p.0).collect())
     }
     fn begin_back_write(&mut self) -> io::Result<&mut [PixelArgb8888]> {
-        self.syncs.0 += 1;
+        if !self.back_cpu_active {
+            self.syncs.0 += 1;
+            self.back_cpu_active = true;
+        }
         Ok(&mut self.bufs[self.back])
     }
     fn end_back_write_and_flip(&mut self) -> io::Result<()> {
-        self.syncs.1 += 1;
+        if self.back_cpu_active {
+            self.syncs.1 += 1;
+            self.back_cpu_active = false;
+        }
         self.back ^= 1;
         self.flips += 1;
         Ok(())
@@ -608,7 +997,8 @@ fn query_size(fd: RawFd, scn: u32) -> io::Result<(u32, u32)> {
 }
 
 fn ion_heap_candidates(fd: RawFd) -> Vec<(u32, String)> {
-    let pref = std::env::var("SLINT_ION_HEAP")
+    let pref = std::env::var("SOLION_ION_HEAP")
+        .or_else(|_| std::env::var("SLINT_ION_HEAP"))
         .unwrap_or_default()
         .to_ascii_lowercase();
     let order: &[u32] = match pref.as_str() {
@@ -675,4 +1065,34 @@ fn set_cfg(
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_sunxi_vsync_uevent_and_58_6hz_normalization() {
+        let pkt = b"change@/devices/platform/disp\0ACTION=change\0VSYNC0=17064846\0\0";
+        assert_eq!(parse_sunxi_vsync_uevent(pkt, 0), Some(17_064_846));
+        assert_eq!(parse_sunxi_vsync_uevent(pkt, 1), None);
+        assert_eq!(normalize_vsync_delta_ns(17_064_846), Some(17_064_846));
+        assert_eq!(normalize_vsync_delta_ns(17_065), Some(17_065_000));
+        assert_eq!(normalize_vsync_delta_ns(100), None);
+        assert_eq!(parse_sunxi_vsync_uevent(b"VSYNC0=notanumber\0", 0), None);
+    }
+
+    #[test]
+    fn headless_sync_brackets_balance_one_to_one() {
+        let mut h = HeadlessDisplay::new(16, 16).expect("h");
+        let _ = h.begin_back_write().expect("b1");
+        let _ = h.begin_back_write().expect("b2");
+        assert_eq!((h.sync_start_count(), h.sync_end_count()), (1, 0));
+        h.end_back_write_and_flip().expect("flip");
+        assert_eq!((h.sync_start_count(), h.sync_end_count()), (1, 1));
+        let _ = h.begin_back_write().expect("b3");
+        h.abort_back_write();
+        h.abort_back_write();
+        assert_eq!((h.sync_start_count(), h.sync_end_count()), (2, 2));
+    }
 }

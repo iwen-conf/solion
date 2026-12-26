@@ -1,14 +1,19 @@
 //! Framework-agnostic [`SolionConfig`], [`SolionWaker`], [`SolionRunner`], & optional Slint `Platform`.
+//! Integrates demand-gated hardware VSync, [`CoalescingWaker`], and [`DataHub`] async pipes.
 
 use std::os::fd::RawFd;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use crate::damage::{Point, Rect};
-use crate::disp2::{Disp2Config, DisplayBackend, DisplaySurface, HeadlessDisplay, open_display};
+use crate::disp2::{
+    Disp2Config, DisplayBackend, DisplaySurface, HeadlessDisplay, VsyncMode, open_display,
+};
 use crate::error::Error;
 use crate::input::{InputConfig, InputEvent, InputManager};
+use crate::pipeline::{CoalescingWaker, DataHub};
 use crate::pixel::Rotation;
 use crate::scheduler::{FramePacer, wait_fds};
 use crate::window::{FrameComposer, FrameTelemetry, PresentMode};
@@ -22,11 +27,13 @@ fn elapsed_ns(c: &Instant) -> u64 {
 pub struct SolionConfig {
     pub backend: DisplayBackend,
     pub present_mode: PresentMode,
+    pub vsync_mode: VsyncMode,
     pub rotation: Rotation,
     pub disp2: Disp2Config,
     pub input: InputConfig,
     pub target_fps: u32,
     pub show_cursor: bool,
+    pub stats_path: Option<PathBuf>,
     pub headless_size: Option<(u32, u32)>,
 }
 
@@ -39,11 +46,13 @@ impl Default for SolionConfig {
         Self {
             backend: DisplayBackend::from_env(),
             present_mode: PresentMode::from_env(),
+            vsync_mode: VsyncMode::from_env(),
             rotation: Rotation::from_env(),
             disp2: Disp2Config::default(),
             input: InputConfig::default(),
             target_fps: 60,
             show_cursor: cursor,
+            stats_path: None,
             headless_size: None,
         }
     }
@@ -81,21 +90,24 @@ impl SolionWaker {
 }
 
 /// Framework-agnostic runtime combining [`FrameComposer`], [`InputManager`], [`FramePacer`],
-/// and zero-polling `eventfd` + `ppoll` waiting.
+/// [`DataHub`], demand-gated hardware VSync, and zero-polling `eventfd` + `ppoll` waiting.
 pub struct SolionRunner {
     pub composer: FrameComposer,
     pub input: InputManager,
     pub pacer: FramePacer,
+    pub data_hub: DataHub,
     pub show_cursor: bool,
     event_fd: RawFd,
     quit: Arc<AtomicBool>,
     waker: SolionWaker,
+    coalescer: CoalescingWaker,
     clock: Instant,
     poll_fds: Vec<libc::pollfd>,
 }
 
 impl SolionRunner {
-    pub fn open(cfg: SolionConfig) -> Result<Self, Error> {
+    pub fn open(mut cfg: SolionConfig) -> Result<Self, Error> {
+        cfg.disp2.vsync_mode = cfg.vsync_mode;
         let surface: Box<dyn DisplaySurface> = match cfg.headless_size {
             Some((w, h)) => Box::new(HeadlessDisplay::new(w, h)?),
             None => open_display(cfg.backend, &cfg.disp2)?,
@@ -114,21 +126,31 @@ impl SolionRunner {
         }
         let quit = Arc::new(AtomicBool::new(false));
         let waker = SolionWaker::new(quit.clone(), event_fd);
+        let coalescer = CoalescingWaker::from_raw_fd(event_fd);
+        let mut composer = FrameComposer::new(surface, cfg.present_mode);
+        if cfg.stats_path.is_some() {
+            composer.set_stats_path(cfg.stats_path);
+        }
         Ok(Self {
-            composer: FrameComposer::new(surface, cfg.present_mode),
+            composer,
             input,
             pacer: FramePacer::with_fps(cfg.target_fps),
+            data_hub: DataHub::new(coalescer.clone()),
             show_cursor: cfg.show_cursor,
             event_fd,
             quit,
             waker,
+            coalescer,
             clock: Instant::now(),
-            poll_fds: Vec::with_capacity(8),
+            poll_fds: Vec::with_capacity(10),
         })
     }
 
     pub fn waker(&self) -> SolionWaker {
         self.waker.clone()
+    }
+    pub fn coalescing_waker(&self) -> CoalescingWaker {
+        self.coalescer.clone()
     }
     pub fn width(&self) -> u32 {
         self.composer.width()
@@ -153,20 +175,26 @@ impl SolionRunner {
         self.input.poll_events_into(out);
     }
 
-    /// Blocks via `ppoll` until input arrives, `waker.wake()` fires, or `timeout_ns` expires,
-    /// then drains pending input events into `out`.
+    /// Blocks via `ppoll` until input, coalesced async pipe data, hardware VSync, or `timeout_ns`
+    /// fires, then drains pending input events into `out` and bound pipes via `data_hub`.
     pub fn wait_and_poll(&mut self, timeout_ns: Option<u64>, out: &mut Vec<InputEvent>) -> bool {
         self.input.fill_poll_fds(&mut self.poll_fds, self.event_fd);
+        let vsync_fd = self.composer.surface().vsync_fd();
+        if let Some(vfd) = vsync_fd {
+            self.poll_fds.push(libc::pollfd {
+                fd: vfd,
+                events: libc::POLLIN,
+                revents: 0,
+            });
+        }
         let now = elapsed_ns(&self.clock);
         let timer_dl = timeout_ns.map(|d| now.saturating_add(d));
         let wait_ns = self.pacer.poll_timeout_ns(now, timer_dl);
         let rc = wait_fds(&mut self.poll_fds, wait_ns);
         if rc > 0 {
             self.input.handle_poll_revents(&self.poll_fds);
-            if self
-                .poll_fds
-                .last()
-                .is_some_and(|p| p.fd == self.event_fd && p.revents & libc::POLLIN != 0)
+            if let Some(p) = self.poll_fds.iter().find(|p| p.fd == self.event_fd)
+                && p.revents & libc::POLLIN != 0
             {
                 let mut v = 0u64;
                 while unsafe { libc::read(self.event_fd, (&mut v as *mut u64).cast(), 8) } < 0
@@ -174,7 +202,17 @@ impl SolionRunner {
                 {
                 }
             }
+            if let Some(vfd) = vsync_fd
+                && let Some(p) = self.poll_fds.iter().find(|p| p.fd == vfd)
+                && p.revents & libc::POLLIN != 0
+            {
+                let measured = self.composer.surface_mut().handle_vsync_readable();
+                self.pacer
+                    .on_vsync_signal(elapsed_ns(&self.clock), measured);
+            }
         }
+        let _ = self.data_hub.drain_all();
+        self.composer.maybe_flush_stats();
         self.input.poll_events_into(out);
         !self.quit.load(Ordering::Relaxed)
     }
@@ -227,11 +265,17 @@ mod slint_platform {
     use i_slint_renderer_software::RenderingRotation;
 
     use super::*;
+    use crate::input::pointer_held;
+    use crate::pipeline::{
+        AsyncResult, AsyncWorkerRx, FetcherClient, PipeReader, PipeWriter, async_request_channel,
+        data_pipe,
+    };
     use crate::window::SolionWindowAdapter;
 
     #[derive(Clone)]
     struct SolionProxy {
         waker: SolionWaker,
+        coalescer: CoalescingWaker,
         tx: Sender<Box<dyn FnOnce() + Send>>,
     }
 
@@ -248,9 +292,8 @@ mod slint_platform {
             self.tx
                 .send(f)
                 .map_err(|_| EventLoopError::EventLoopTerminated)?;
-            self.waker
-                .wake()
-                .map_err(|_| EventLoopError::EventLoopTerminated)
+            self.coalescer.wake();
+            Ok(())
         }
     }
 
@@ -278,11 +321,13 @@ mod slint_platform {
     pub struct SolionPlatformBuilder {
         present_mode: PresentMode,
         backend: DisplayBackend,
+        vsync_mode: VsyncMode,
         rotation: RenderingRotation,
         disp2_config: Disp2Config,
         input_config: InputConfig,
         show_cursor: bool,
         target_fps: u32,
+        stats_path: Option<PathBuf>,
         design_size: Option<(f32, f32)>,
         fonts: Vec<FontSrc>,
         tel_cb: RefCell<Option<TelCb>>,
@@ -309,11 +354,13 @@ mod slint_platform {
             Self {
                 present_mode: PresentMode::from_env(),
                 backend: DisplayBackend::from_env(),
+                vsync_mode: VsyncMode::from_env(),
                 rotation: Rotation::from_env().into(),
                 disp2_config: Disp2Config::default(),
                 input_config: InputConfig::default(),
                 show_cursor: cursor,
                 target_fps: 60,
+                stats_path: None,
                 design_size: None,
                 fonts: Vec::new(),
                 tel_cb: RefCell::new(None),
@@ -322,6 +369,7 @@ mod slint_platform {
         }
         setter!(with_present_mode, present_mode: PresentMode);
         setter!(with_display_backend, backend: DisplayBackend);
+        setter!(with_vsync_mode, vsync_mode: VsyncMode);
         setter!(with_rotation, rotation: RenderingRotation);
         setter!(with_disp2_config, disp2_config: Disp2Config);
         setter!(with_disable_legacy_fb0, disp2_config.disable_legacy_fb0_layer: Option<(u32, u32)>);
@@ -332,6 +380,7 @@ mod slint_platform {
         setter!(with_input_blacklist, input_config.blacklist: Vec<String>);
         setter!(with_show_cursor, show_cursor: bool);
         setter!(with_target_fps, target_fps: u32);
+        setter!(with_stats_path, stats_path: Option<PathBuf>);
         pub fn with_channel_layer(mut self, ch: u32, lyr: u32, z: u8) -> Self {
             (
                 self.disp2_config.channel,
@@ -373,6 +422,8 @@ mod slint_platform {
         event_fd: RawFd,
         quit: Arc<AtomicBool>,
         rx: Receiver<Box<dyn FnOnce() + Send>>,
+        coalescer: CoalescingWaker,
+        hub: RefCell<DataHub>,
         proxy: SolionProxy,
     }
 
@@ -383,6 +434,31 @@ mod slint_platform {
         pub fn adapter(&self) -> Option<Rc<SolionWindowAdapter>> {
             self.adapter.borrow().clone()
         }
+        pub fn coalescing_waker(&self) -> CoalescingWaker {
+            self.coalescer.clone()
+        }
+        pub fn create_pipe<T: Clone + Send + 'static>(
+            &self,
+            initial: T,
+        ) -> (PipeWriter<T>, PipeReader<T>) {
+            data_pipe(initial, Some(self.coalescer.clone()))
+        }
+        pub fn bind_pipe<T, F>(&self, reader: PipeReader<T>, on_update: F)
+        where
+            T: Send + 'static,
+            F: FnMut(&T) + 'static,
+        {
+            self.hub.borrow_mut().bind_pipe(reader, on_update);
+        }
+        pub fn create_async_channel<Req: Send + 'static, Resp: Clone + Send + 'static>(
+            &self,
+        ) -> (
+            FetcherClient<Req>,
+            AsyncWorkerRx<Req, Resp>,
+            PipeReader<AsyncResult<Resp>>,
+        ) {
+            async_request_channel(Some(self.coalescer.clone()))
+        }
 
         fn make(b: SolionPlatformBuilder, headless: Option<(u32, u32)>) -> Result<Self, Error> {
             let event_fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
@@ -391,8 +467,10 @@ mod slint_platform {
             }
             let (tx, rx) = channel();
             let quit = Arc::new(AtomicBool::new(false));
+            let coalescer = CoalescingWaker::from_raw_fd(event_fd);
             let proxy = SolionProxy {
                 waker: SolionWaker::new(quit.clone(), event_fd),
+                coalescer: coalescer.clone(),
                 tx,
             };
             Ok(Self {
@@ -404,6 +482,8 @@ mod slint_platform {
                 event_fd,
                 quit,
                 rx,
+                hub: RefCell::new(DataHub::new(coalescer.clone())),
+                coalescer,
                 proxy,
             })
         }
@@ -437,13 +517,15 @@ mod slint_platform {
                     && t.frame_index.is_multiple_of(n)
                 {
                     tracing::info!(
-                        "f={} {:?} ok={} r={:.2}ms p={:.2}ms d={}B",
+                        "f={} {:?} ok={} r={:.2}ms p={:.2}ms v={:.2}ms d={}B dma_err={}",
                         t.frame_index,
                         t.mode,
                         t.presented,
                         t.render_ms(),
                         t.present_ms(),
-                        t.dirty_bytes
+                        t.vsync_wait_ms(),
+                        t.dirty_bytes,
+                        t.dma_sync_errors
                     );
                 }
                 if let Some(cb) = self.b.tel_cb.borrow_mut().as_mut() {
@@ -463,11 +545,13 @@ mod slint_platform {
 
     impl Platform for SolionPlatform {
         fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
+            let mut disp_cfg = self.b.disp2_config.clone();
+            disp_cfg.vsync_mode = self.b.vsync_mode;
             let surface: Box<dyn DisplaySurface> = match self.headless {
                 Some((w, h)) => Box::new(
                     HeadlessDisplay::new(w, h).map_err(|e| PlatformError::Other(e.to_string()))?,
                 ),
-                None => open_display(self.b.backend, &self.b.disp2_config)
+                None => open_display(self.b.backend, &disp_cfg)
                     .map_err(|e| PlatformError::Other(format!("display open failed: {e}")))?,
             };
             let (pw, ph) = (surface.width(), surface.height());
@@ -511,6 +595,11 @@ mod slint_platform {
             *self.input.borrow_mut() = Some(mgr);
             let a = SolionWindowAdapter::new(surface, self.b.present_mode)
                 .map_err(PlatformError::from)?;
+            if self.b.stats_path.is_some() {
+                a.composer
+                    .borrow_mut()
+                    .set_stats_path(self.b.stats_path.clone());
+            }
             a.renderer.set_rendering_rotation(self.b.rotation);
             for f in &self.b.fonts {
                 let r = match f {
@@ -560,10 +649,14 @@ mod slint_platform {
                 FramePacer::with_fps(self.b.target_fps),
                 None,
             );
-            let (mut fds, mut evs) = (Vec::with_capacity(8), Vec::with_capacity(32));
+            let (mut fds, mut evs) = (Vec::with_capacity(10), Vec::with_capacity(32));
             while !self.quit.load(Ordering::Relaxed) {
+                self.coalescer.mark_drained();
                 while let Ok(f) = self.rx.try_recv() {
                     f();
+                }
+                if self.hub.borrow_mut().drain_all() {
+                    a.needs_redraw.set(true);
                 }
                 i_slint_core::platform::update_timers_and_animations();
                 inp.poll_into(&mut evs);
@@ -576,6 +669,12 @@ mod slint_platform {
                     cur_pos = next_cur;
                     a.needs_redraw.set(true);
                 }
+                let active_motion =
+                    a.needs_redraw.get() || a.window.has_active_animations() || pointer_held();
+                a.composer
+                    .borrow_mut()
+                    .surface_mut()
+                    .set_vsync_active(active_motion);
                 pacer.mark_pending(a.needs_redraw.get() || a.window.has_active_animations());
                 self.step_render(&a, inp, cur_pos.is_some(), &clk, &mut pacer);
                 if self.quit.load(Ordering::Relaxed) {
@@ -585,10 +684,20 @@ mod slint_platform {
                 let t_ns = i_slint_core::platform::duration_until_next_timer_update()
                     .map(|d| now.saturating_add(d.as_nanos().min(u64::MAX as u128) as u64));
                 inp.fill_poll_fds(&mut fds, self.event_fd);
+                let vsync_fd = a.composer.borrow().surface().vsync_fd();
+                if let Some(vfd) = vsync_fd {
+                    fds.push(libc::pollfd {
+                        fd: vfd,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    });
+                }
                 let rc = wait_fds(&mut fds, pacer.poll_timeout_ns(now, t_ns));
                 if rc > 0 {
                     inp.handle_poll_revents(&fds);
-                    if fds.last().is_some_and(|p| p.revents & libc::POLLIN != 0) {
+                    if let Some(p) = fds.iter().find(|p| p.fd == self.event_fd)
+                        && p.revents & libc::POLLIN != 0
+                    {
                         let mut v = 0u64;
                         while unsafe { libc::read(self.event_fd, (&mut v as *mut u64).cast(), 8) }
                             < 0
@@ -596,8 +705,24 @@ mod slint_platform {
                         {
                         }
                     }
+                    if let Some(vfd) = vsync_fd
+                        && let Some(p) = fds.iter().find(|p| p.fd == vfd)
+                        && p.revents & libc::POLLIN != 0
+                    {
+                        let measured = a
+                            .composer
+                            .borrow_mut()
+                            .surface_mut()
+                            .handle_vsync_readable();
+                        pacer.on_vsync_signal(elapsed_ns(&clk), measured);
+                    }
                 }
+                a.composer.borrow_mut().maybe_flush_stats();
             }
+            a.composer
+                .borrow_mut()
+                .surface_mut()
+                .set_vsync_active(false);
             self.quit.store(false, Ordering::Relaxed);
             Ok(())
         }

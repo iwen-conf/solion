@@ -1,15 +1,23 @@
-//! Framework-agnostic double-buffered [`FrameComposer`], seqlock telemetry, and optional Slint adapter.
+//! Framework-agnostic double-buffered [`FrameComposer`], rolling P50/P95/Max telemetry,
+//! atomic `/tmp/solion-stats.json` writer, PPM front-buffer capture, and optional Slint adapter.
 
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::damage::{self, DamageRegion, Point, Rect, SavedCursorPatch};
 use crate::disp2::DisplaySurface;
 use crate::error::Error;
 use crate::pixel::{Canvas2d, PixelArgb8888};
 
+const RING_CAP: usize = 128;
+const DEFAULT_STATS_PATH: &str = "/tmp/solion-stats.json";
+const DEFAULT_STATS_INTERVAL_MS: u64 = 5000;
+const DEFAULT_CAPTURE_TRIGGER: &str = "/tmp/solion-capture.req";
+
 static TEL_SEQ: AtomicU64 = AtomicU64::new(0);
-static TEL: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static TEL: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum PresentMode {
@@ -39,6 +47,8 @@ pub struct FrameTelemetry {
     pub presented: bool,
     pub render_us: u64,
     pub present_us: u64,
+    pub vsync_wait_us: u64,
+    pub dma_sync_errors: u64,
     pub frame_interval_us: u64,
     pub dirty_rects: usize,
     pub dirty_bytes: usize,
@@ -51,11 +61,15 @@ impl FrameTelemetry {
     pub fn present_ms(&self) -> f32 {
         self.present_us as f32 / 1000.0
     }
-    fn skip(frame_index: u64, mode: PresentMode, render_us: u64) -> Self {
+    pub fn vsync_wait_ms(&self) -> f32 {
+        self.vsync_wait_us as f32 / 1000.0
+    }
+    fn skip(frame_index: u64, mode: PresentMode, render_us: u64, dma_sync_errors: u64) -> Self {
         Self {
             frame_index,
             mode,
             render_us,
+            dma_sync_errors,
             ..Default::default()
         }
     }
@@ -66,9 +80,140 @@ impl FrameTelemetry {
             presented: true,
             render_us: r_us,
             present_us: p_us,
-            frame_interval_us: 0,
             dirty_rects: dr,
             dirty_bytes: db,
+            ..Default::default()
+        }
+    }
+    fn with_hw_stats(mut self, vsync_wait_us: u64, dma_sync_errors: u64) -> Self {
+        self.vsync_wait_us = vsync_wait_us;
+        self.dma_sync_errors = dma_sync_errors;
+        self
+    }
+}
+
+/// Summary percentiles computed from a rolling 128-frame window.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct LatencyStats {
+    pub min_us: u64,
+    pub p50_us: u64,
+    pub p95_us: u64,
+    pub max_us: u64,
+}
+
+/// Field-diagnostics snapshot serialized atomically to `/tmp/solion-stats.json`.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct TelemetrySnapshot {
+    pub backend: &'static str,
+    pub mode: PresentMode,
+    pub width: u32,
+    pub height: u32,
+    pub total_frames: u64,
+    pub presented_frames: u64,
+    pub skipped_frames: u64,
+    pub flips: u64,
+    pub dma_sync_errors: u64,
+    pub vsync_waits: u64,
+    pub panel_milli_hz: u32,
+    pub delivered_fps_milli: u32,
+    pub dirty_bytes_total: u64,
+    pub samples: usize,
+    pub render: LatencyStats,
+    pub present: LatencyStats,
+    pub vsync_wait: LatencyStats,
+}
+
+impl TelemetrySnapshot {
+    /// Serializes this snapshot to compact JSON with zero external JSON crate dependency.
+    pub fn to_json(&self) -> String {
+        let mode = match self.mode {
+            PresentMode::DirectDmaBuf => "direct",
+            PresentMode::ShadowDirty => "shadow",
+        };
+        format!(
+            concat!(
+                "{{\"backend\":\"{}\",\"mode\":\"{}\",\"width\":{},\"height\":{},",
+                "\"total_frames\":{},\"presented_frames\":{},\"skipped_frames\":{},",
+                "\"flips\":{},\"dma_sync_errors\":{},\"vsync_waits\":{},",
+                "\"panel_hz\":{:.2},\"delivered_fps\":{:.2},\"dirty_bytes_total\":{},",
+                "\"samples\":{},",
+                "\"render_us\":{{\"min\":{},\"p50\":{},\"p95\":{},\"max\":{}}},",
+                "\"present_us\":{{\"min\":{},\"p50\":{},\"p95\":{},\"max\":{}}},",
+                "\"vsync_wait_us\":{{\"min\":{},\"p50\":{},\"p95\":{},\"max\":{}}}}}\n"
+            ),
+            self.backend,
+            mode,
+            self.width,
+            self.height,
+            self.total_frames,
+            self.presented_frames,
+            self.skipped_frames,
+            self.flips,
+            self.dma_sync_errors,
+            self.vsync_waits,
+            self.panel_milli_hz as f64 / 1000.0,
+            self.delivered_fps_milli as f64 / 1000.0,
+            self.dirty_bytes_total,
+            self.samples,
+            self.render.min_us,
+            self.render.p50_us,
+            self.render.p95_us,
+            self.render.max_us,
+            self.present.min_us,
+            self.present.p50_us,
+            self.present.p95_us,
+            self.present.max_us,
+            self.vsync_wait.min_us,
+            self.vsync_wait.p50_us,
+            self.vsync_wait.p95_us,
+            self.vsync_wait.max_us,
+        )
+    }
+}
+
+struct LatencyRing {
+    render: [u64; RING_CAP],
+    present: [u64; RING_CAP],
+    vsync: [u64; RING_CAP],
+    head: usize,
+    len: usize,
+}
+
+impl LatencyRing {
+    const fn new() -> Self {
+        Self {
+            render: [0; RING_CAP],
+            present: [0; RING_CAP],
+            vsync: [0; RING_CAP],
+            head: 0,
+            len: 0,
+        }
+    }
+
+    fn push(&mut self, r: u64, p: u64, v: u64) {
+        self.render[self.head] = r;
+        self.present[self.head] = p;
+        self.vsync[self.head] = v;
+        self.head = (self.head + 1) % RING_CAP;
+        if self.len < RING_CAP {
+            self.len += 1;
+        }
+    }
+
+    fn stats(buf: &[u64; RING_CAP], len: usize) -> LatencyStats {
+        if len == 0 {
+            return LatencyStats::default();
+        }
+        let mut tmp = [0u64; RING_CAP];
+        tmp[..len].copy_from_slice(&buf[..len]);
+        let s = &mut tmp[..len];
+        s.sort_unstable();
+        let p95_idx = ((len - 1) * 95) / 100;
+        LatencyStats {
+            min_us: s[0],
+            p50_us: s[len / 2],
+            p95_us: s[p95_idx],
+            max_us: s[len - 1],
         }
     }
 }
@@ -83,7 +228,7 @@ pub fn last_telemetry() -> Option<FrameTelemetry> {
         if s == 0 || !s.is_multiple_of(2) {
             continue;
         }
-        let v = [0, 1, 2, 3].map(|i| TEL[i].load(Ordering::Relaxed));
+        let v = [0, 1, 2, 3, 4, 5].map(|i| TEL[i].load(Ordering::Relaxed));
         std::sync::atomic::fence(Ordering::Acquire);
         if TEL_SEQ.load(Ordering::Relaxed) == s {
             let mode = if v[2] & (1 << 62) != 0 {
@@ -97,6 +242,8 @@ pub fn last_telemetry() -> Option<FrameTelemetry> {
                 presented: v[2] & (1 << 63) != 0,
                 render_us: v[1] >> 32,
                 present_us: v[1] & 0xffff_ffff,
+                vsync_wait_us: v[4],
+                dma_sync_errors: v[5],
                 frame_interval_us: v[2] & 0xffff_ffff,
                 dirty_rects: (v[3] >> 32) as usize,
                 dirty_bytes: (v[3] & 0xffff_ffff) as usize,
@@ -122,7 +269,41 @@ pub(crate) fn record_telemetry(t: FrameTelemetry) {
         ((t.dirty_rects as u64).min(m) << 32) | (t.dirty_bytes as u64).min(m),
         Ordering::Relaxed,
     );
+    TEL[4].store(t.vsync_wait_us, Ordering::Relaxed);
+    TEL[5].store(t.dma_sync_errors, Ordering::Relaxed);
     TEL_SEQ.store(s.wrapping_add(1), Ordering::Release);
+}
+
+fn default_stats_path(backend_name: &str) -> Option<PathBuf> {
+    if let Ok(v) = std::env::var("SOLION_STATS_PATH") {
+        let t = v.trim();
+        if t.is_empty() || t == "0" || t.eq_ignore_ascii_case("off") {
+            return None;
+        }
+        return Some(PathBuf::from(t));
+    }
+    if backend_name == "headless" {
+        None
+    } else {
+        Some(PathBuf::from(DEFAULT_STATS_PATH))
+    }
+}
+
+fn default_stats_interval() -> Duration {
+    let ms = std::env::var("SOLION_STATS_INTERVAL_MS")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|&n| n >= 250)
+        .unwrap_or(DEFAULT_STATS_INTERVAL_MS);
+    Duration::from_millis(ms)
+}
+
+fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let tmp = path.with_extension("tmp");
+    let mut f = std::fs::File::create(&tmp)?;
+    f.write_all(bytes)?;
+    drop(f);
+    std::fs::rename(&tmp, path)
 }
 
 fn validate_external_frame(
@@ -167,8 +348,8 @@ fn validate_external_frame(
     Ok(reg)
 }
 
-/// Framework-agnostic double-buffered compositor supporting zero-copy `DirectDmaBuf` delta sync
-/// and `ShadowDirty` prefix/suffix trimmed uploads for Rust, Mygo, Slint, and C/C++ UIs.
+/// Framework-agnostic double-buffered compositor supporting zero-copy `DirectDmaBuf` delta sync,
+/// `ShadowDirty` prefix/suffix trimmed uploads, rolling P50/P95/Max telemetry, and front capture.
 pub struct FrameComposer {
     surface: Box<dyn DisplaySurface>,
     present_mode: PresentMode,
@@ -181,11 +362,22 @@ pub struct FrameComposer {
     last_at: Option<Instant>,
     init: bool,
     frames: u64,
+    presented_frames: u64,
+    skipped_frames: u64,
+    vsync_waits: u64,
+    dirty_bytes_total: u64,
+    ring: LatencyRing,
+    stats_path: Option<PathBuf>,
+    stats_interval: Duration,
+    last_stats_flush: Instant,
+    last_flushed_frame: u64,
+    last_flushed_presented: u64,
 }
 
 impl FrameComposer {
     pub fn new(surface: Box<dyn DisplaySurface>, present_mode: PresentMode) -> Self {
         let (w, h) = (surface.width(), surface.height());
+        let stats_path = default_stats_path(surface.backend_name());
         Self {
             surface,
             present_mode,
@@ -198,9 +390,22 @@ impl FrameComposer {
             last_at: None,
             init: false,
             frames: 0,
+            presented_frames: 0,
+            skipped_frames: 0,
+            vsync_waits: 0,
+            dirty_bytes_total: 0,
+            ring: LatencyRing::new(),
+            stats_path,
+            stats_interval: default_stats_interval(),
+            last_stats_flush: Instant::now(),
+            last_flushed_frame: 0,
+            last_flushed_presented: 0,
         }
     }
 
+    pub fn set_stats_path(&mut self, path: Option<PathBuf>) {
+        self.stats_path = path;
+    }
     pub fn width(&self) -> u32 {
         self.surface.width()
     }
@@ -229,6 +434,95 @@ impl FrameComposer {
         self.surface.as_mut()
     }
 
+    /// Computes a rolling P50/P95/Max diagnostics snapshot over the last 128 presented frames.
+    pub fn telemetry_snapshot(&self) -> TelemetrySnapshot {
+        let elapsed_ms = self.last_stats_flush.elapsed().as_millis().max(1) as u64;
+        let dp = self
+            .presented_frames
+            .saturating_sub(self.last_flushed_presented);
+        let delivered_fps_milli = (dp.saturating_mul(1_000_000) / elapsed_ms).min(u32::MAX as u64);
+        TelemetrySnapshot {
+            backend: self.surface.backend_name(),
+            mode: self.present_mode,
+            width: self.surface.width(),
+            height: self.surface.height(),
+            total_frames: self.frames,
+            presented_frames: self.presented_frames,
+            skipped_frames: self.skipped_frames,
+            flips: self.surface.flip_count(),
+            dma_sync_errors: self.surface.dma_sync_errors(),
+            vsync_waits: self.vsync_waits,
+            panel_milli_hz: self.surface.panel_milli_hz(),
+            delivered_fps_milli: delivered_fps_milli as u32,
+            dirty_bytes_total: self.dirty_bytes_total,
+            samples: self.ring.len,
+            render: LatencyRing::stats(&self.ring.render, self.ring.len),
+            present: LatencyRing::stats(&self.ring.present, self.ring.len),
+            vsync_wait: LatencyRing::stats(&self.ring.vsync, self.ring.len),
+        }
+    }
+
+    /// Atomically writes the current [`TelemetrySnapshot`] JSON to `path`.
+    pub fn write_stats_json(&self, path: &Path) -> Result<(), Error> {
+        let json = self.telemetry_snapshot().to_json();
+        atomic_write_bytes(path, json.as_bytes())?;
+        Ok(())
+    }
+
+    /// Captures the live active front buffer (after `DMA_SYNC_READ` on Disp2) as a binary PPM (`P6`).
+    pub fn capture_front_ppm(&self, path: &Path) -> Result<(), Error> {
+        let px = self
+            .surface
+            .front_pixels()
+            .ok_or_else(|| Error::Other("front buffer readback unsupported".into()))?;
+        let (w, h) = (
+            self.surface.width() as usize,
+            self.surface.height() as usize,
+        );
+        let header = format!("P6\n{w} {h}\n255\n");
+        let mut out = Vec::with_capacity(header.len() + w * h * 3);
+        out.extend_from_slice(header.as_bytes());
+        for &argb in px.iter().take(w * h) {
+            out.push((argb >> 16) as u8);
+            out.push((argb >> 8) as u8);
+            out.push(argb as u8);
+        }
+        atomic_write_bytes(path, &out)?;
+        Ok(())
+    }
+
+    /// Periodically flushes `/tmp/solion-stats.json` (only if new frames ran) and services an
+    /// optional `/tmp/solion-capture.req` front-buffer capture request.
+    pub fn maybe_flush_stats(&mut self) {
+        if self.last_stats_flush.elapsed() < self.stats_interval {
+            return;
+        }
+        if let Some(ref path) = self.stats_path
+            && self.frames > self.last_flushed_frame
+            && self.write_stats_json(path).is_ok()
+        {
+            self.last_flushed_frame = self.frames;
+            self.last_flushed_presented = self.presented_frames;
+        }
+        let trigger = std::env::var("SOLION_CAPTURE_TRIGGER")
+            .unwrap_or_else(|_| DEFAULT_CAPTURE_TRIGGER.to_string());
+        if !trigger.is_empty() && trigger != "0" && Path::new(&trigger).exists() {
+            if let Ok(target) = std::fs::read_to_string(&trigger) {
+                let dest = target.trim();
+                let out_path = if dest.is_empty() {
+                    PathBuf::from("/tmp/solion-front.ppm")
+                } else {
+                    PathBuf::from(dest)
+                };
+                if let Err(e) = self.capture_front_ppm(&out_path) {
+                    tracing::warn!("front capture failed ({}): {e}", out_path.display());
+                }
+            }
+            let _ = std::fs::remove_file(&trigger);
+        }
+        self.last_stats_flush = Instant::now();
+    }
+
     fn next_interval(&mut self) -> u64 {
         let now = Instant::now();
         self.last_at.replace(now).map_or(0, |p| {
@@ -239,6 +533,21 @@ impl FrameComposer {
     fn next_frame(&mut self) -> u64 {
         self.frames = self.frames.saturating_add(1);
         self.frames
+    }
+
+    fn observe(&mut self, t: FrameTelemetry) {
+        if t.presented {
+            self.presented_frames = self.presented_frames.saturating_add(1);
+            self.dirty_bytes_total = self.dirty_bytes_total.saturating_add(t.dirty_bytes as u64);
+            if t.vsync_wait_us > 0 {
+                self.vsync_waits = self.vsync_waits.saturating_add(1);
+            }
+            self.ring.push(t.render_us, t.present_us, t.vsync_wait_us);
+        } else {
+            self.skipped_frames = self.skipped_frames.saturating_add(1);
+        }
+        record_telemetry(t);
+        self.maybe_flush_stats();
     }
 
     /// Renders a frame via a user callback returning `(damage_region, reported_dirty_count, reported_bytes)`.
@@ -252,7 +561,7 @@ impl FrameComposer {
             PresentMode::DirectDmaBuf => self.render_direct_with(cur, draw)?,
         };
         t.frame_interval_us = iv;
-        record_telemetry(t);
+        self.observe(t);
         Ok(t)
     }
 
@@ -379,7 +688,12 @@ impl FrameComposer {
         let fi = self.next_frame();
         if !full && scene.is_empty() && !cur_chg {
             self.init = true;
-            return Ok(FrameTelemetry::skip(fi, PresentMode::ShadowDirty, r_us));
+            return Ok(FrameTelemetry::skip(
+                fi,
+                PresentMode::ShadowDirty,
+                r_us,
+                self.surface.dma_sync_errors(),
+            ));
         }
         if cur_chg {
             if let Some(o) = self.page_cursor[pg] {
@@ -391,16 +705,25 @@ impl FrameComposer {
             self.page_cursor[pg] = crect;
         }
         let t_p = Instant::now();
-        let back = self.surface.begin_back_write()?;
-        let bytes = self.page_damage[pg].diff_copy_to_surface(&self.render_buf, w, back, stride);
-        if !full && !cur_chg && bytes == 0 {
-            self.page_damage[pg].clear();
-            self.surface.abort_back_write();
-            return Ok(FrameTelemetry::skip(fi, PresentMode::ShadowDirty, r_us));
-        }
-        if let Some(pos) = cur {
-            let _ = damage::save_patch_and_draw(back, stride, w, h, pos);
-        }
+        let bytes = {
+            let back = self.surface.begin_back_write()?;
+            let b = self.page_damage[pg].diff_copy_to_surface(&self.render_buf, w, back, stride);
+            if !full && !cur_chg && b == 0 {
+                self.page_damage[pg].clear();
+                self.surface.abort_back_write();
+                return Ok(FrameTelemetry::skip(
+                    fi,
+                    PresentMode::ShadowDirty,
+                    r_us,
+                    self.surface.dma_sync_errors(),
+                ));
+            }
+            if let Some(pos) = cur {
+                let _ = damage::save_patch_and_draw(back, stride, w, h, pos);
+            }
+            b
+        };
+        let v_us = self.surface.last_vsync_wait_us();
         self.surface.end_back_write_and_flip()?;
         let dr = self.page_damage[pg].rect_count();
         self.page_damage[pg].clear();
@@ -413,7 +736,8 @@ impl FrameComposer {
             elapsed_us(t_p),
             dr,
             bytes,
-        ))
+        )
+        .with_hw_stats(v_us, self.surface.dma_sync_errors()))
     }
 
     fn render_direct_with<F>(
@@ -443,7 +767,7 @@ impl FrameComposer {
             self.direct_unsynced
         };
         if !unsynced.is_empty() {
-            self.surface.begin_back_write()?;
+            let _ = self.surface.begin_back_write()?;
             let front_p = self.cursor_patches[pg ^ 1].clone();
             if let Err(e) = self.surface.sync_from_front(&unsynced, front_p.as_ref()) {
                 self.surface.abort_back_write();
@@ -463,11 +787,17 @@ impl FrameComposer {
                 (reg, c, b)
             }
         };
+        let v_us = self.surface.last_vsync_wait_us();
         let r_us = elapsed_us(t_r);
         let cur_chg = self.last_cursor != cur || (had && cur.is_none());
         if !full && dr == 0 && !cur_chg {
             self.surface.abort_back_write();
-            return Ok(FrameTelemetry::skip(fi, PresentMode::DirectDmaBuf, r_us));
+            return Ok(FrameTelemetry::skip(
+                fi,
+                PresentMode::DirectDmaBuf,
+                r_us,
+                self.surface.dma_sync_errors(),
+            ));
         }
         let t_p = Instant::now();
         if let Some(pos) = cur {
@@ -478,14 +808,10 @@ impl FrameComposer {
         self.direct_unsynced = scene;
         self.last_cursor = cur;
         self.init = true;
-        Ok(FrameTelemetry::done(
-            fi,
-            PresentMode::DirectDmaBuf,
-            r_us,
-            elapsed_us(t_p),
-            dr,
-            db,
-        ))
+        Ok(
+            FrameTelemetry::done(fi, PresentMode::DirectDmaBuf, r_us, elapsed_us(t_p), dr, db)
+                .with_hw_stats(v_us, self.surface.dma_sync_errors()),
+        )
     }
 }
 
@@ -557,6 +883,9 @@ mod slint_adapter {
                 })
         }
 
+        pub fn telemetry_snapshot(&self) -> TelemetrySnapshot {
+            self.composer.borrow().telemetry_snapshot()
+        }
         pub fn front_pixels(&self) -> Option<Vec<u32>> {
             self.composer.borrow().front_pixels()
         }

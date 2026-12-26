@@ -89,10 +89,23 @@ const (
 	TouchUp TouchPhase = 3
 )
 
+// VsyncMode selects hardware VSync synchronization behavior.
+type VsyncMode uint8
+
+const (
+	// VsyncAuto enables hardware VSync only during active motion/animation.
+	VsyncAuto VsyncMode = 0
+	// VsyncOn keeps hardware VSync enabled whenever supported.
+	VsyncOn VsyncMode = 1
+	// VsyncOff disables hardware VSync waiting.
+	VsyncOff VsyncMode = 2
+)
+
 // Config configures a Solion Engine instance.
 type Config struct {
 	Backend       Backend
 	PresentMode   PresentMode
+	VsyncMode     VsyncMode
 	RotationDeg   uint32
 	TargetFPS     uint32
 	Width         uint32
@@ -117,19 +130,21 @@ type InputEvent struct {
 	DY       float32
 }
 
-// Telemetry matches the Rust #[repr(C)] SolionCTelemetry layout.
+// Telemetry matches the Rust #[repr(C)] SolionCTelemetry layout (ABI v2).
 type Telemetry struct {
-	FrameIndex uint64
-	RenderUs   uint64
-	PresentUs  uint64
-	DirtyBytes uint64
-	DirtyRects uint32
-	Presented  uint8
-	Mode       uint8
-	Reserved   uint16
+	FrameIndex    uint64
+	RenderUs      uint64
+	PresentUs     uint64
+	DirtyBytes    uint64
+	VsyncWaitUs   uint64
+	DmaSyncErrors uint64
+	DirtyRects    uint32
+	Presented     uint8
+	Mode          uint8
+	Reserved      uint16
 }
 
-// cConfig matches the Rust #[repr(C)] SolionCConfig layout.
+// cConfig matches the Rust #[repr(C)] SolionCConfig layout (ABI v2).
 type cConfig struct {
 	Backend     uint32
 	PresentMode uint32
@@ -141,6 +156,8 @@ type cConfig struct {
 	SwapXY      uint8
 	InvertX     uint8
 	InvertY     uint8
+	VsyncMode   uint8
+	Reserved    [3]uint8
 }
 
 // cRect matches the Rust #[repr(C)] SolionCRect layout.
@@ -149,21 +166,28 @@ type cRect struct {
 }
 
 type nativeSyms struct {
-	abiVersion  func() uint32
-	open        func(cfg uintptr) uintptr
-	close       func(h uintptr)
-	dimensions  func(h, outW, outH, outStride uintptr) int32
-	backendName func(h uintptr) *byte
-	wake        func(h uintptr) int32
-	requestQuit func(h uintptr) int32
-	pollEvents  func(h, outEvents uintptr, cap uintptr) int32
-	waitAndPoll func(h uintptr, nextTimerNs int64, outEvents uintptr, cap uintptr) int32
-	presentRGBA func(h, rgba uintptr, rgbaLen, stride uintptr, w, ht uint32, dmg uintptr, dmgLen uintptr, outTel uintptr) int32
-	presentBGRA func(h, bgra uintptr, bgraLen, stride uintptr, w, ht uint32, dmg uintptr, dmgLen uintptr, outTel uintptr) int32
-	frontCopy   func(h, outARGB uintptr, capPx uintptr) int32
-	flipCount   func(h uintptr) uint64
-	injectTouch func(h uintptr, phase uint8, rawX, rawY int32) int32
-	lastError   func(outBuf uintptr, cap uintptr) uintptr
+	abiVersion      func() uint32
+	open            func(cfg uintptr) uintptr
+	close           func(h uintptr)
+	dimensions      func(h, outW, outH, outStride uintptr) int32
+	backendName     func(h uintptr) *byte
+	wake            func(h uintptr) int32
+	requestQuit     func(h uintptr) int32
+	pollEvents      func(h, outEvents uintptr, cap uintptr) int32
+	waitAndPoll     func(h uintptr, nextTimerNs int64, outEvents uintptr, cap uintptr) int32
+	presentRGBA     func(h, rgba uintptr, rgbaLen, stride uintptr, w, ht uint32, dmg uintptr, dmgLen uintptr, outTel uintptr) int32
+	presentBGRA     func(h, bgra uintptr, bgraLen, stride uintptr, w, ht uint32, dmg uintptr, dmgLen uintptr, outTel uintptr) int32
+	frontCopy       func(h, outARGB uintptr, capPx uintptr) int32
+	flipCount       func(h uintptr) uint64
+	writeStatsJSON  func(h, pathPtr, pathLen uintptr) int32
+	captureFrontPPM func(h, pathPtr, pathLen uintptr) int32
+	pipeCreate      func(h uintptr) uintptr
+	pipeDestroy     func(p uintptr)
+	pipePublish     func(p, dataPtr, dataLen uintptr, dedup uint8) int32
+	pipeSetActive   func(p uintptr, active uint8)
+	pipePoll        func(p, outPtr, cap uintptr) int32
+	injectTouch     func(h uintptr, phase uint8, rawX, rawY int32) int32
+	lastError       func(outBuf uintptr, cap uintptr) uintptr
 }
 
 var (
@@ -340,6 +364,41 @@ func loadNative() (*nativeSyms, error) {
 			return
 		}
 		purego.RegisterFunc(&s.flipCount, addr)
+		if addr, err = lookup("solion_write_stats_json"); err != nil {
+			loadErr = err
+			return
+		}
+		purego.RegisterFunc(&s.writeStatsJSON, addr)
+		if addr, err = lookup("solion_capture_front_ppm"); err != nil {
+			loadErr = err
+			return
+		}
+		purego.RegisterFunc(&s.captureFrontPPM, addr)
+		if addr, err = lookup("solion_pipe_create"); err != nil {
+			loadErr = err
+			return
+		}
+		purego.RegisterFunc(&s.pipeCreate, addr)
+		if addr, err = lookup("solion_pipe_destroy"); err != nil {
+			loadErr = err
+			return
+		}
+		purego.RegisterFunc(&s.pipeDestroy, addr)
+		if addr, err = lookup("solion_pipe_publish"); err != nil {
+			loadErr = err
+			return
+		}
+		purego.RegisterFunc(&s.pipePublish, addr)
+		if addr, err = lookup("solion_pipe_set_active"); err != nil {
+			loadErr = err
+			return
+		}
+		purego.RegisterFunc(&s.pipeSetActive, addr)
+		if addr, err = lookup("solion_pipe_poll"); err != nil {
+			loadErr = err
+			return
+		}
+		purego.RegisterFunc(&s.pipePoll, addr)
 		if addr, err = lookup("solion_inject_touch_test"); err != nil {
 			loadErr = err
 			return
@@ -350,8 +409,8 @@ func loadNative() (*nativeSyms, error) {
 			return
 		}
 		purego.RegisterFunc(&s.lastError, addr)
-		if v := s.abiVersion(); v != 1 {
-			loadErr = fmt.Errorf("solion: ABI version mismatch got=%d want=1", v)
+		if v := s.abiVersion(); v != 2 {
+			loadErr = fmt.Errorf("solion: ABI version mismatch got=%d want=2", v)
 			return
 		}
 		loadedSyms = s
@@ -449,6 +508,7 @@ func Open(cfg Config) (*Engine, error) {
 			SwapXY:      boolU8(cfg.SwapXY),
 			InvertX:     boolU8(cfg.InvertX),
 			InvertY:     boolU8(cfg.InvertY),
+			VsyncMode:   uint8(cfg.VsyncMode),
 		}
 		h := syms.open(uintptr(unsafe.Pointer(&cc)))
 		if h == 0 {
@@ -852,6 +912,66 @@ func (e *Engine) FlipCount() uint64 {
 		return e.soft.flips
 	}
 	return e.syms.flipCount(e.handle)
+}
+
+// WriteStatsJSON 原子写出遥测统计 JSON 文件
+// 请求体
+// path 目标文件路径
+// 响应体
+// 错误信息，成功为 nil
+func (e *Engine) WriteStatsJSON(path string) error {
+	if path == "" {
+		return errors.New("solion: empty stats path")
+	}
+	if e.soft != nil {
+		data := fmt.Sprintf(
+			"{\"backend\":%q,\"width\":%d,\"height\":%d,\"flips\":%d,\"dma_sync_errors\":0}\n",
+			e.backend, e.w, e.h, e.soft.flips,
+		)
+		tmp := path + ".tmp"
+		if err := os.WriteFile(tmp, []byte(data), 0644); err != nil {
+			return err
+		}
+		return os.Rename(tmp, path)
+	}
+	pb := []byte(path)
+	if e.syms.writeStatsJSON(e.handle, uintptr(unsafe.Pointer(&pb[0])), uintptr(len(pb))) != 0 {
+		return errors.New(lastNativeError(e.syms))
+	}
+	return nil
+}
+
+// CaptureFrontPPM 将当前前缓冲导出为二进制 PPM 文件
+// 请求体
+// path 目标 PPM 文件路径
+// 响应体
+// 错误信息，成功为 nil
+func (e *Engine) CaptureFrontPPM(path string) error {
+	if path == "" {
+		return errors.New("solion: empty capture path")
+	}
+	if e.soft != nil {
+		px, err := e.FrontPixels()
+		if err != nil {
+			return err
+		}
+		hdr := fmt.Sprintf("P6\n%d %d\n255\n", e.w, e.h)
+		buf := make([]byte, 0, len(hdr)+len(px)*3)
+		buf = append(buf, hdr...)
+		for _, argb := range px {
+			buf = append(buf, byte(argb>>16), byte(argb>>8), byte(argb))
+		}
+		tmp := path + ".tmp"
+		if err := os.WriteFile(tmp, buf, 0644); err != nil {
+			return err
+		}
+		return os.Rename(tmp, path)
+	}
+	pb := []byte(path)
+	if e.syms.captureFrontPPM(e.handle, uintptr(unsafe.Pointer(&pb[0])), uintptr(len(pb))) != 0 {
+		return errors.New(lastNativeError(e.syms))
+	}
+	return nil
 }
 
 // InjectTouchTest 注入模拟多点触摸事件用于无头测试
