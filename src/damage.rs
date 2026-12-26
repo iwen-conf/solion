@@ -1,7 +1,6 @@
-//! Zero-heap stack damage region (`<= 4` disjoint rects) & compact bitmask cursor.
+//! Zero-heap stack damage region (`<= 4` disjoint rects), diff upload, & compact bitmask cursor.
 
-use crate::pixel::PixelArgb8888;
-use i_slint_core::api::PhysicalPosition;
+use crate::pixel::{PixelArgb8888, bgra_word_to_argb, rgba_word_to_argb};
 
 pub const MAX_DAMAGE_RECTS: usize = 4;
 pub const CURSOR_WIDTH: usize = 11;
@@ -16,6 +15,69 @@ const CURSOR_FILL: [u16; CURSOR_HEIGHT] = [
     0x000, 0x000, 0x002, 0x006, 0x00e, 0x01e, 0x03e, 0x006, 0x00a, 0x010, 0x000,
 ];
 
+/// Framework-agnostic physical pixel coordinate.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Point {
+    pub x: i32,
+    pub y: i32,
+}
+
+impl Point {
+    #[inline(always)]
+    pub const fn new(x: i32, y: i32) -> Self {
+        Self { x, y }
+    }
+}
+
+/// Framework-agnostic logical coordinate.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct LogicalPoint {
+    pub x: f32,
+    pub y: f32,
+}
+
+impl LogicalPoint {
+    #[inline(always)]
+    pub const fn new(x: f32, y: f32) -> Self {
+        Self { x, y }
+    }
+}
+
+#[cfg(feature = "slint")]
+impl From<i_slint_core::api::PhysicalPosition> for Point {
+    #[inline(always)]
+    fn from(p: i_slint_core::api::PhysicalPosition) -> Self {
+        Self { x: p.x, y: p.y }
+    }
+}
+
+#[cfg(feature = "slint")]
+impl From<Point> for i_slint_core::api::PhysicalPosition {
+    #[inline(always)]
+    fn from(p: Point) -> Self {
+        Self::new(p.x, p.y)
+    }
+}
+
+#[cfg(feature = "slint")]
+impl From<i_slint_core::api::LogicalPosition> for LogicalPoint {
+    #[inline(always)]
+    fn from(p: i_slint_core::api::LogicalPosition) -> Self {
+        Self { x: p.x, y: p.y }
+    }
+}
+
+#[cfg(feature = "slint")]
+impl From<LogicalPoint> for i_slint_core::api::LogicalPosition {
+    #[inline(always)]
+    fn from(p: LogicalPoint) -> Self {
+        Self::new(p.x, p.y)
+    }
+}
+
+#[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Rect {
     pub x: u32,
@@ -261,11 +323,247 @@ impl DamageRegion {
         px * 4
     }
 
+    /// Diff-uploads premultiplied BGRA bytes (`[B, G, R, A]`, Mygo `raster.Image` /
+    /// `DamageSurface` layout) into opaque `0xffRRGGBB` `dst` pixels, skipping unchanged spans.
+    pub fn diff_copy_bgra_bytes(
+        &self,
+        src: &[u8],
+        src_stride_bytes: usize,
+        dst: &mut [PixelArgb8888],
+        dst_stride_px: usize,
+    ) -> (DamageRegion, usize) {
+        self.diff_copy_packed_bytes(src, src_stride_bytes, dst, dst_stride_px, false)
+    }
+
+    /// Diff-uploads RGBA bytes (`[R, G, B, A]`, Mygo `*image.RGBA` layout) into opaque
+    /// `0xffRRGGBB` `dst` pixels with AVX2/SWAR channel swizzle, skipping unchanged spans.
+    pub fn diff_copy_rgba_bytes(
+        &self,
+        src: &[u8],
+        src_stride_bytes: usize,
+        dst: &mut [PixelArgb8888],
+        dst_stride_px: usize,
+    ) -> (DamageRegion, usize) {
+        self.diff_copy_packed_bytes(src, src_stride_bytes, dst, dst_stride_px, true)
+    }
+
+    fn diff_copy_packed_bytes(
+        &self,
+        src: &[u8],
+        src_stride_bytes: usize,
+        dst: &mut [PixelArgb8888],
+        dst_stride_px: usize,
+        is_rgba: bool,
+    ) -> (DamageRegion, usize) {
+        let (mut actual, mut px) = (DamageRegion::EMPTY, 0usize);
+        for &r in &self.rects[..self.count] {
+            let (x, y, w, h) = (
+                r.x as usize,
+                r.y as usize,
+                r.width as usize,
+                r.height as usize,
+            );
+            let row_bytes = w.saturating_mul(4);
+            let x_bytes = x.saturating_mul(4);
+            for row in y..y + h {
+                let s0 = match row
+                    .checked_mul(src_stride_bytes)
+                    .and_then(|v| v.checked_add(x_bytes))
+                {
+                    Some(v) => v,
+                    None => continue,
+                };
+                let d0 = match row
+                    .checked_mul(dst_stride_px)
+                    .and_then(|v| v.checked_add(x))
+                {
+                    Some(v) => v,
+                    None => continue,
+                };
+                if s0.saturating_add(row_bytes) > src.len() || d0.saturating_add(w) > dst.len() {
+                    continue;
+                }
+                let srow = &src[s0..s0 + row_bytes];
+                let drow = &mut dst[d0..d0 + w];
+                let span = if is_rgba {
+                    diff_write_rgba_row(srow, drow)
+                } else {
+                    diff_write_bgra_row(srow, drow)
+                };
+                if let Some((first, last)) = span {
+                    px += last - first;
+                    actual.add(Rect::new(
+                        (x + first) as u32,
+                        row as u32,
+                        (last - first) as u32,
+                        1,
+                    ));
+                }
+            }
+        }
+        (actual, px * 4)
+    }
+
     #[inline(always)]
     fn remove(&mut self, i: usize) {
         self.rects.copy_within(i + 1..self.count, i);
         self.count -= 1;
     }
+}
+
+#[inline(always)]
+fn read_le_u32(chunk: &[u8; 4]) -> u32 {
+    u32::from_le_bytes(*chunk)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn diff_write_rgba_row_avx2(
+    src: &[u8],
+    dst: &mut [PixelArgb8888],
+) -> Option<(usize, usize)> {
+    use core::arch::x86_64::*;
+    let shuffle = _mm256_setr_epi8(
+        2, 1, 0, -1, 6, 5, 4, -1, 10, 9, 8, -1, 14, 13, 12, -1, 2, 1, 0, -1, 6, 5, 4, -1, 10, 9, 8,
+        -1, 14, 13, 12, -1,
+    );
+    let alpha = _mm256_set1_epi32(0xff00_0000_u32 as i32);
+    let (sc, st) = src.as_chunks::<32>();
+    let (dc, dt) = dst.as_chunks_mut::<8>();
+    let (mut first, mut last) = (usize::MAX, 0usize);
+    for (ci, (s8, d8)) in sc.iter().zip(dc.iter_mut()).enumerate() {
+        let base = ci * 8;
+        unsafe {
+            let v = _mm256_loadu_si256(s8.as_ptr().cast::<__m256i>());
+            let converted = _mm256_or_si256(_mm256_shuffle_epi8(v, shuffle), alpha);
+            let cur = _mm256_loadu_si256(d8.as_ptr().cast::<__m256i>());
+            let eq = _mm256_cmpeq_epi32(converted, cur);
+            let mask = _mm256_movemask_ps(_mm256_castsi256_ps(eq)) as u32;
+            if mask != 0xff {
+                let diff_bits = (!mask) & 0xff;
+                let lo = diff_bits.trailing_zeros() as usize;
+                let hi = 8 - (diff_bits.leading_zeros() as usize - 24);
+                _mm256_storeu_si256(d8.as_mut_ptr().cast::<__m256i>(), converted);
+                first = first.min(base + lo);
+                last = last.max(base + hi);
+            }
+        }
+    }
+    let tail_base = sc.len() * 8;
+    for (ti, (s4, d)) in st.as_chunks::<4>().0.iter().zip(dt.iter_mut()).enumerate() {
+        let val = rgba_word_to_argb(read_le_u32(s4));
+        if d.0 != val {
+            d.0 = val;
+            first = first.min(tail_base + ti);
+            last = last.max(tail_base + ti + 1);
+        }
+    }
+    (first < last).then_some((first, last))
+}
+
+#[inline]
+fn diff_write_rgba_row(src: &[u8], dst: &mut [PixelArgb8888]) -> Option<(usize, usize)> {
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx2") {
+        return unsafe { diff_write_rgba_row_avx2(src, dst) };
+    }
+    let (sc, st) = src.as_chunks::<16>();
+    let (dc, dt) = dst.as_chunks_mut::<4>();
+    let (mut first, mut last) = (usize::MAX, 0usize);
+    for (ci, (s4, d4)) in sc.iter().zip(dc.iter_mut()).enumerate() {
+        let base = ci * 4;
+        for (j, (px, d)) in s4.as_chunks::<4>().0.iter().zip(d4.iter_mut()).enumerate() {
+            let val = rgba_word_to_argb(read_le_u32(px));
+            if d.0 != val {
+                d.0 = val;
+                first = first.min(base + j);
+                last = last.max(base + j + 1);
+            }
+        }
+    }
+    let tail_base = sc.len() * 4;
+    for (ti, (px, d)) in st.as_chunks::<4>().0.iter().zip(dt.iter_mut()).enumerate() {
+        let val = rgba_word_to_argb(read_le_u32(px));
+        if d.0 != val {
+            d.0 = val;
+            first = first.min(tail_base + ti);
+            last = last.max(tail_base + ti + 1);
+        }
+    }
+    (first < last).then_some((first, last))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn diff_write_bgra_row_avx2(
+    src: &[u8],
+    dst: &mut [PixelArgb8888],
+) -> Option<(usize, usize)> {
+    use core::arch::x86_64::*;
+    let alpha = _mm256_set1_epi32(0xff00_0000_u32 as i32);
+    let (sc, st) = src.as_chunks::<32>();
+    let (dc, dt) = dst.as_chunks_mut::<8>();
+    let (mut first, mut last) = (usize::MAX, 0usize);
+    for (ci, (s8, d8)) in sc.iter().zip(dc.iter_mut()).enumerate() {
+        let base = ci * 8;
+        unsafe {
+            let converted =
+                _mm256_or_si256(_mm256_loadu_si256(s8.as_ptr().cast::<__m256i>()), alpha);
+            let cur = _mm256_loadu_si256(d8.as_ptr().cast::<__m256i>());
+            let eq = _mm256_cmpeq_epi32(converted, cur);
+            let mask = _mm256_movemask_ps(_mm256_castsi256_ps(eq)) as u32;
+            if mask != 0xff {
+                let diff_bits = (!mask) & 0xff;
+                let lo = diff_bits.trailing_zeros() as usize;
+                let hi = 8 - (diff_bits.leading_zeros() as usize - 24);
+                _mm256_storeu_si256(d8.as_mut_ptr().cast::<__m256i>(), converted);
+                first = first.min(base + lo);
+                last = last.max(base + hi);
+            }
+        }
+    }
+    let tail_base = sc.len() * 8;
+    for (ti, (px, d)) in st.as_chunks::<4>().0.iter().zip(dt.iter_mut()).enumerate() {
+        let val = bgra_word_to_argb(read_le_u32(px));
+        if d.0 != val {
+            d.0 = val;
+            first = first.min(tail_base + ti);
+            last = last.max(tail_base + ti + 1);
+        }
+    }
+    (first < last).then_some((first, last))
+}
+
+#[inline]
+fn diff_write_bgra_row(src: &[u8], dst: &mut [PixelArgb8888]) -> Option<(usize, usize)> {
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx2") {
+        return unsafe { diff_write_bgra_row_avx2(src, dst) };
+    }
+    let (sc, st) = src.as_chunks::<16>();
+    let (dc, dt) = dst.as_chunks_mut::<4>();
+    let (mut first, mut last) = (usize::MAX, 0usize);
+    for (ci, (s4, d4)) in sc.iter().zip(dc.iter_mut()).enumerate() {
+        let base = ci * 4;
+        for (j, (px, d)) in s4.as_chunks::<4>().0.iter().zip(d4.iter_mut()).enumerate() {
+            let val = bgra_word_to_argb(read_le_u32(px));
+            if d.0 != val {
+                d.0 = val;
+                first = first.min(base + j);
+                last = last.max(base + j + 1);
+            }
+        }
+    }
+    let tail_base = sc.len() * 4;
+    for (ti, (px, d)) in st.as_chunks::<4>().0.iter().zip(dt.iter_mut()).enumerate() {
+        let val = bgra_word_to_argb(read_le_u32(px));
+        if d.0 != val {
+            d.0 = val;
+            first = first.min(tail_base + ti);
+            last = last.max(tail_base + ti + 1);
+        }
+    }
+    (first < last).then_some((first, last))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -275,7 +573,7 @@ pub struct SavedCursorPatch {
 }
 
 #[inline]
-pub fn cursor_rect(pos: Option<PhysicalPosition>, width: u32, height: u32) -> Option<Rect> {
+pub fn cursor_rect(pos: Option<Point>, width: u32, height: u32) -> Option<Rect> {
     let p = pos?;
     Rect::clip_to_canvas(
         p.x.saturating_sub(CURSOR_HOTSPOT_X),
@@ -292,7 +590,7 @@ pub fn save_patch_and_draw(
     stride: usize,
     width: u32,
     height: u32,
-    pos: PhysicalPosition,
+    pos: Point,
 ) -> Option<SavedCursorPatch> {
     let rect = cursor_rect(Some(pos), width, height)?;
     let (ox, oy) = (
@@ -369,7 +667,6 @@ mod tests {
             );
         }
 
-        // Verify diff_copy_to_surface trims unchanged spans and returns 0 when identical.
         let mut diff_dst = src.clone();
         let all = DamageRegion::full(w, h);
         assert_eq!(
@@ -384,7 +681,6 @@ mod tests {
         );
         assert_eq!(diff_dst, src);
 
-        // Verify copy_between_surfaces preserves independent row-pitch padding without skew.
         let mut p_src = vec![PixelArgb8888(0xff77_8899); stride * h as usize];
         for row in 0..h as usize {
             for col in 0..w as usize {
@@ -405,23 +701,50 @@ mod tests {
     }
 
     #[test]
+    fn diff_copy_rgba_and_bgra_swizzle_and_skip_unchanged() {
+        let (w, h) = (19u32, 4u32);
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        let mut bgra = vec![0u8; (w * h * 4) as usize];
+        for i in 0..(w * h) as usize {
+            let (r, g, b, a) = ((i * 3) as u8, (i * 5) as u8, (i * 7) as u8, 0x80u8);
+            rgba[i * 4..i * 4 + 4].copy_from_slice(&[r, g, b, a]);
+            bgra[i * 4..i * 4 + 4].copy_from_slice(&[b, g, r, a]);
+        }
+        let all = DamageRegion::full(w, h);
+        let mut d1 = vec![PixelArgb8888(0); (w * h) as usize];
+        let (m1, b1) = all.diff_copy_rgba_bytes(&rgba, w as usize * 4, &mut d1, w as usize);
+        assert!(!m1.is_empty() && b1 == (w * h * 4) as usize);
+        assert_eq!(d1[1].0, 0xff03_0507);
+        let (m2, b2) = all.diff_copy_rgba_bytes(&rgba, w as usize * 4, &mut d1, w as usize);
+        assert!(m2.is_empty() && b2 == 0);
+
+        let mut d2 = vec![PixelArgb8888(0); (w * h) as usize];
+        let (mb1, bb1) = all.diff_copy_bgra_bytes(&bgra, w as usize * 4, &mut d2, w as usize);
+        assert!(!mb1.is_empty() && bb1 == (w * h * 4) as usize);
+        assert_eq!(d1, d2);
+
+        // Mutate one pixel in the middle and confirm tight diff span.
+        rgba[(2 * w as usize + 10) * 4..][..4].copy_from_slice(&[0x11, 0x22, 0x33, 0xff]);
+        let (m3, b3) = all.diff_copy_rgba_bytes(&rgba, w as usize * 4, &mut d1, w as usize);
+        assert_eq!(d1[2 * w as usize + 10].0, 0xff11_2233);
+        assert_eq!(m3.as_slice(), &[Rect::new(10, 2, 1, 1)]);
+        assert_eq!(b3, 4);
+    }
+
+    #[test]
     fn cursor_patch_round_trips_and_clips() {
         let mut buf: Vec<_> = (0..32 * 32)
             .map(|i| PixelArgb8888(0xff00_0000 | i))
             .collect();
         let orig = buf.clone();
-        let patch =
-            save_patch_and_draw(&mut buf, 32, 32, 32, PhysicalPosition::new(5, 6)).expect("draw");
+        let patch = save_patch_and_draw(&mut buf, 32, 32, 32, Point::new(5, 6)).expect("draw");
         assert_ne!(buf, orig);
         restore_patch(&mut buf, 32, &patch);
         assert_eq!(buf, orig);
         assert_eq!(
-            cursor_rect(Some(PhysicalPosition::new(1023, 599)), 1024, 600),
+            cursor_rect(Some(Point::new(1023, 599)), 1024, 600),
             Some(Rect::new(1023, 599, 1, 1))
         );
-        assert_eq!(
-            cursor_rect(Some(PhysicalPosition::new(1024, 600)), 1024, 600),
-            None
-        );
+        assert_eq!(cursor_rect(Some(Point::new(1024, 600)), 1024, 600), None);
     }
 }

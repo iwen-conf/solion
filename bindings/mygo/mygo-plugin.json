@@ -1,0 +1,10 @@
+{
+  "libraries": [
+    {
+      "name": "solion",
+      "build": {
+        "cargo": "./native"
+      }
+    }
+  ]
+}

@@ -22,10 +22,10 @@ const ION_HEAP_QUERY: u32 = 0xc018_4908;
 const DMA_HEAP_ALLOC: u32 = 0xc018_4800;
 const DMA_SYNC: u32 = 0x4008_6200;
 
-/// Display backend selection (`SLINT_DISP2_BACKEND=auto|disp2|drm|fbdev|headless`).
+/// Display backend selection (`SOLION_BACKEND` / `SLINT_DISP2_BACKEND=auto|disp2|drm|fbdev|headless`).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum DisplayBackend {
-    /// Auto ladder: `Disp2` (T113) -> `DRM/KMS` (Linux 5.x) -> `fbdev` (unless `SLINT_BACKEND_NO_FB0=1`).
+    /// Auto ladder: `Disp2` (T113) -> `DRM/KMS` (Linux 5.x) -> `fbdev` (unless `SOLION_BACKEND_NO_FB0=1`).
     #[default]
     Auto,
     Disp2,
@@ -36,7 +36,8 @@ pub enum DisplayBackend {
 
 impl DisplayBackend {
     pub fn from_env() -> Self {
-        let s = std::env::var("SLINT_DISP2_BACKEND")
+        let s = std::env::var("SOLION_BACKEND")
+            .or_else(|_| std::env::var("SLINT_DISP2_BACKEND"))
             .unwrap_or_default()
             .to_ascii_lowercase();
         match s.as_str() {
@@ -123,12 +124,21 @@ impl Default for Disp2Config {
         Self {
             ion_path: "/dev/ion".into(),
             disp_path: "/dev/disp".into(),
-            screen_id: env_u32("SLINT_DISP2_SCREEN").unwrap_or(0),
-            channel: env_u32("SLINT_DISP2_CHANNEL").unwrap_or(1),
-            layer_id: env_u32("SLINT_DISP2_LAYER").unwrap_or(1),
-            zorder: env_u32("SLINT_DISP2_ZORDER").unwrap_or(20).min(255) as u8,
+            screen_id: env_u32("SOLION_SCREEN")
+                .or_else(|| env_u32("SLINT_DISP2_SCREEN"))
+                .unwrap_or(0),
+            channel: env_u32("SOLION_CHANNEL")
+                .or_else(|| env_u32("SLINT_DISP2_CHANNEL"))
+                .unwrap_or(1),
+            layer_id: env_u32("SOLION_LAYER")
+                .or_else(|| env_u32("SLINT_DISP2_LAYER"))
+                .unwrap_or(1),
+            zorder: env_u32("SOLION_ZORDER")
+                .or_else(|| env_u32("SLINT_DISP2_ZORDER"))
+                .unwrap_or(20)
+                .min(255) as u8,
             disable_legacy_fb0_layer: Some((1, 0)),
-            size_override: env_size("SLINT_DISP2_SIZE"),
+            size_override: env_size("SOLION_SIZE").or_else(|| env_size("SLINT_DISP2_SIZE")),
         }
     }
 }
@@ -147,6 +157,9 @@ pub struct Disp2Info {
 }
 
 pub trait DisplaySurface {
+    fn backend_name(&self) -> &'static str {
+        "display"
+    }
     fn width(&self) -> u32;
     fn height(&self) -> u32;
     fn stride_pixels(&self) -> usize;
@@ -203,7 +216,8 @@ pub fn open_display(
         DisplayBackend::Drm => Ok(Box::new(DrmDumbDisplay::open_auto()?)),
         DisplayBackend::LinuxFb => Ok(Box::new(LinuxFbFallbackDisplay::open_auto()?)),
         DisplayBackend::Headless => {
-            let (w, h) = env_size("SLINT_HEADLESS")
+            let (w, h) = env_size("SOLION_HEADLESS")
+                .or_else(|| env_size("SLINT_HEADLESS"))
                 .or(cfg.size_override)
                 .unwrap_or((1024, 600));
             Ok(Box::new(HeadlessDisplay::new(w, h)?))
@@ -215,12 +229,14 @@ pub fn open_display(
             if let Ok(drm) = DrmDumbDisplay::open_auto() {
                 return Ok(Box::new(drm));
             }
-            let no_fb0 = std::env::var("SLINT_BACKEND_NO_FB0")
+            let no_fb0 = std::env::var("SOLION_BACKEND_NO_FB0")
+                .or_else(|_| std::env::var("SLINT_BACKEND_NO_FB0"))
                 .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
             if !no_fb0 && let Ok(fb) = LinuxFbFallbackDisplay::open_auto() {
                 return Ok(Box::new(fb));
             }
-            if let Some((w, h)) = env_size("SLINT_HEADLESS") {
+            if let Some((w, h)) = env_size("SOLION_HEADLESS").or_else(|| env_size("SLINT_HEADLESS"))
+            {
                 return Ok(Box::new(HeadlessDisplay::new(w, h)?));
             }
             Err(io::Error::new(
@@ -395,6 +411,9 @@ impl Disp2Display {
 }
 
 impl DisplaySurface for Disp2Display {
+    fn backend_name(&self) -> &'static str {
+        "disp2"
+    }
     fn width(&self) -> u32 {
         self.info.width
     }
@@ -519,6 +538,9 @@ impl HeadlessDisplay {
 }
 
 impl DisplaySurface for HeadlessDisplay {
+    fn backend_name(&self) -> &'static str {
+        "headless"
+    }
     fn width(&self) -> u32 {
         self.w
     }

@@ -1,72 +1,139 @@
 # Solion
 
-**面向全志 T113 与通用 Linux 5.x 开发板的 Slint `=1.19.1` 高性能平台后端**
+**面向全志 T113 / A133 与通用 Linux 5.x 开发板的通用嵌入式显示、零拷贝合成与输入引擎**
 
-*Sunxi Disp2 (`ION` + `dma-heap`) / DRM/KMS / fbdev platform backend for Slint `=1.19.1` — zero `/dev/fb0` on T113, zero C build dependencies, zero-copy `DirectDmaBuf` default, exact 60.00 Hz `ppoll` pacing, and CPUI-style SWAR/AVX2 rendering fast paths.*
+*Universal embedded display, zero-copy DMA-BUF compositor, SWAR/AVX2 2D raster, 60.00 Hz `ppoll` pacer, and pure-`libc` `evdev` input engine — decoupled for **Mygo** (Go, zero-CGO `purego`), **Slint `=1.19.1`**, and custom **Rust / C / C++ / Zig** UIs (`zero linuxfb` on Disp2/DRM).*
 
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
-[![Slint](https://img.shields.io/badge/Slint-%3D1.19.1-0ea5e9.svg)](https://slint.rs)
-[![Targets](https://img.shields.io/badge/Linux%205.x-armv7--musl%20%7C%20aarch64--musl%20%7C%20x86__64-10b981.svg)](#多架构交叉编译)
+[![Mygo](https://img.shields.io/badge/Mygo-zero--CGO%20purego-10b981.svg)](#快速接入-mygogo)
+[![Slint](https://img.shields.io/badge/Slint-%3D1.19.1%20optional-0ea5e9.svg)](#快速接入-slint-1191)
+[![Targets](https://img.shields.io/badge/Linux%205.x-armv7--musl%20%7C%20aarch64--musl%20%7C%20x86__64-6366f1.svg)](#多架构交叉编译)
 
 ---
 
-## v0.3.0 兼容性全景升级（零性能/内存/帧率回退）
+## v0.4.0 解耦架构：一套底座，多框架通用
 
-在保持 **`0.0 KB` 默认阴影像素堆内存、`0.0 次/秒` 空闲唤醒、精准 `60.00 FPS`（10 万帧漂移 `0 ns`）** 的前提下，打通 T113 与通用 Linux 5.x 开发板兼容矩阵：
+Solion 已从单一 Slint 后端解耦为 **零 UI 框架依赖的核心引擎** + **可插拔框架适配层**：
 
-### 1. 四级自适应显示通道（`DisplayBackend::Auto`）
+```text
+                    ┌──────────────────────────────────────────┐
+                    │         上层 UI / 渲染器（按需选用）         │
+                    │  Mygo (Go)  │  Slint 1.19.1  │ C/Zig/Rust│
+                    └──────┬──────┴────────┬───────┴─────┬─────┘
+                           │               │             │
+            purego 零 CGO  │  feature=slint│  feature=capi
+                           ▼               ▼             ▼
+          bindings/mygo (Go)   SolionWindowAdapter   solion::capi
+          mygo-plugin.json     SolionPixelBuffer     solion-capi (603KB .so)
+          RunLegacy/PointTester SolionPlatform
+                           │               │             │
+                           └───────────────┴──────┬──────┘
+                                                  ▼
+               ┌────────────────────────────────────────────────────┐
+               │       Solion Core (--no-default-features)          │
+               │  零 Slint / 零 fontique / 仅 5 个轻量依赖            │
+               │  • DisplaySurface: Disp2(ION/dma-heap) -> DRM -> fb│
+               │  • FrameComposer: DirectDmaBuf / ShadowDirty 差分   │
+               │  • Canvas2d: AVX2/SWAR 混色 · 圆角 · 字形 · RGBA/BGRA│
+               │  • InputManager: MT-B / MT-A(gt9xx) / 单点 / 键盘    │
+               │  • FramePacer: 60.00 Hz 零漂移 + ppoll 零空转休眠    │
+               └────────────────────────────────────────────────────┘
+```
 
-| 优先级 | 通道 | 适用板卡 / 内核 | 说明 |
+### Feature 与产物矩阵
+
+| 使用方式 | Cargo 依赖 / 命令 | 是否包含 Slint / fontique | 说明 |
 | --- | --- | --- | --- |
-| 1 | `Disp2Display`（`/dev/disp`） | 全志 T113 / D1 / A133 / H616 / T507（Linux 5.4 / 5.10 / 5.15） | **T113 下严格零 `/dev/fb0`**；`#[repr(C, align(8))]` 对齐图层结构；自动探测 `/dev/ion` 多 heap（`system -> cma -> carveout -> system_contig`），无 `/dev/ion` 时自动切换 Linux 5.6+ `/dev/dma_heap/{system,linux,cma,reserved}` |
-| 2 | `DrmDumbDisplay`（`/dev/dri/card0..3`） | 通用 Linux 5.x KMS 板卡（RK3568 / RK3588 / i.MX8 / x86 IPC 等） | 纯 `libc` 双缓冲 dumb-buffer（零 `libdrm` C 依赖、零 `/dev/fb0`），支持冷启动 CRTC 解析与任意硬件行对齐 `pitch` |
-| 3 | `LinuxFbFallbackDisplay`（`/dev/fb0`） | 无 Disp2 也无 DRM 的老旧 Linux 5.x 板卡 | 设 `SLINT_BACKEND_NO_FB0=1` 可硬禁用；支持 `32bpp ARGB/XRGB/ABGR/BGRA`、`24bpp RGB888/BGR888`、`16bpp RGB565/BGR565` 及任意位域，双页 `yres_virtual >= 2 * yres` 自动走 `FBIOPAN_DISPLAY` |
-| 4 | `HeadlessDisplay` | CI / 开发机无屏幕环境 | 通过 `SLINT_DISP2_BACKEND=headless` 或 `SLINT_HEADLESS=WxH` 启用 |
-
-### 2. 全志 T113 与 Linux 5.x 输入兼容（零 `xkbcommon`）
-
-- **触摸协议全覆盖**：独立支持 **MT Protocol B**、**MT Protocol A**（修复 T113 `gt9xxnew_ts` 抬手发空 `SYN_MT_REPORT + SYN_REPORT` 导致按住卡死的兼容问题）、以及 **Single-Touch** 电阻/单点屏；部分厂商 Type-B 驱动漏发 `MT_ID = -1` 仅发 `BTN_TOUCH = 0` 时同样安全释放。
-- **防加速度计误触**：单点 `ABS_X/Y` 设备必须同时声明 `BTN_TOUCH` / `BTN_LEFT` / `BTN_TOOL_PEN`，彻底避免把 `mma8452`/`sc7a20`/`mpu6050` 等传感器误认成触摸屏。
-- **坐标容错与旋转联动**：兼容 `EVIOCGABS` 返回 `min == max == 0` 的驱动；支持 `swap_xy` 与 `0/90/180/270` 软旋转（同步作用于 Slint `SoftwareRenderer` 与触摸坐标）。
-- **物理按键 / GPIO Keys / USB 键盘**：直接将 `EV_KEY` 映射为 Slint `KeyPressed` / `KeyPressRepeated` / `KeyReleased`（方向键、回车、Esc、Tab、退格、Delete、Home/End、PageUp/Down、F1–F12 及大小写 ASCII / 符号）。
-- **节点上限翻倍与显式指定**：自动扫描扩展至 `0..64`（`event0..63`），并支持 `SLINT_INPUT_DEVICES=/dev/input/touchscreen0,...`；Linux 下通过 `inotify` 零轮询监听热插拔，无 `inotify` 时自动回退 3 秒轮询。
-
-### 3. Slint `=1.19.1` 与 Linux 5.x 内核兼容加固
-
-- **静态 `musl` 系统字体自动发现**：未传内存字体且未设 `SLINT_FONT_PATH` 时，启动阶段自动扫描 `/usr/share/fonts`、`/usr/local/share/fonts`、`/oem`、`/userdata`（深度 <= 3，最多加载 2 个 `.ttf`/`.ttc`/`.otf`），解决静态 `musl` 无法 `dlopen("libfontconfig.so.1")` 导致的无字问题。
-- **剪贴板与事件循环重入**：完整实现 `DefaultClipboard` 与 `SelectionClipboard` 内存剪贴板；`run_event_loop` 退出时自动复位 `quit` 标志，支持弹窗/多窗口顺序多次 `.run()`。
-- **贴图快路径扩展**：在 `AlphaMap` 字形、`Rgb`、`RgbaPremultiplied` 之外新增非预乘 `Rgba` 与 `alpha < 255` 透明贴图 SWAR 快路径。
-- **`ppoll` -> `poll` 兜底**：裁剪内核或 `seccomp` 返回 `ENOSYS` 时自动平滑降级为 `libc::poll`。
+| 默认完整版（向后兼容 v0.1–v0.3） | `solion`（`default = ["slint", "capi"]`） | 是 | 同时提供通用底座、C-ABI 与 Slint `=1.19.1` 后端 |
+| 纯通用 Rust 核心 | `solion = { default-features = false }` | **否（0 个）** | 仅 `bytemuck` / `libc` / `memmap2` / `thiserror` / `tracing` |
+| 纯 C-ABI 动态/静态库（Mygo / C / Zig） | `cargo build --release -p solion-capi` | **否（0 个）** | 产出 `libsolion.so`（`603 KB`）与 `libsolion.a`，全导出函数带 `catch_unwind` |
 
 ---
 
-## 实测数据（`luwen@192.168.0.60`，x86_64 Linux release，对比 `v0.2.0` 零回退）
+## 快速接入 Mygo（Go）
 
-> 全志 T113 实体板端实测尚未执行（`NOT_RUN`），将交叉编译产物 `t113_bench` 放到板端执行即可采集真机耗时。
+`bindings/mygo` 提供 **零 CGO** `purego` 绑定（符合 Mygo `mygo-plugin.json` 本地路径规范，`"cargo": "./native"`），同时兼容新旧两代 Mygo `ui.Tester` 接口与 `platform.Surface` / `platform.DamageSurface`：
 
-| 指标项 | 旧基准（`linuxfb` / 全屏拷 / 17ms 轮询） | `solion v0.2.0` | `solion v0.3.0` | 结论 |
-| --- | --- | --- | --- | --- |
-| 默认后端像素缓冲堆内存（`1024×600`） | `2,400.0 KB` | `0.0 KB` | **`0.0 KB`** | 零回退 |
-| 空闲期每秒定时唤醒 | `62.5 次/秒` | `0.0 次/秒` | **`0.0 次/秒`** | 零回退 |
-| 目标 60 FPS 调度精度（10 万帧抖动） | `58.82 FPS` | `60.00 FPS`（`0 ns` 漂移） | **`60.00 FPS`（`0 ns` 漂移）** | 零回退 |
-| 双页脏区规划 `damage_plan_2page` | `935.4 ns` | `27.8 ns`（`33.7x`） | **`25.3 ns`（`37.0x`）** | 更快 |
-| 1024px 半透明填充 `span_blend_1024px` | `1,299.8 ns` | `426.0 ns`（`3.04x`） | **`424.3 ns`（`3.06x`）** | 更快 |
-| 256 字形贴图 `glyph_256_blit` | `227.4 us` | `65.7 us`（`3.46x`） | **`64.6 us`（`3.52x`）** | 更快 |
-| 无关输入门控跳过 `unnecessary_render_skip` | `2,103.4 us` | `11.98 us`（`176x`） | **`11.95 us`（`176x`）** | 持平 |
-| 强制调用 `render_frame` 静止跳过 | `2,103.4 us` | `26.18 us`（`80x`） | **`26.50 us`（`79x`）** | 持平 |
-| Tab 0 宽进度条+HUD 更新 `partial_bar_us` | `2,103.4 us` | `55.0 us` | **`54.2 us`（`38.8x`）** | 更快 |
-| Tab 0 全屏重绘（Amdahl 上限） | `2,103.4 us` | `1,930.7 us`（`1.09x`） | **`1,927.7 us`（`1.09x`）** | 持平 |
-| 24 行 BMS 页整帧重绘 `bms_24row_1024x600` | `1,214.0 us` | `733.6 us`（`1.66x`） | **`739.1 us`（`1.64x`）** | 持平 |
-| 24 行 BMS 页状态灯局部更新 `partial_pulse_us` | `1,214.0 us` | `41.9 us`（`29.0x`） | **`41.8 us`（`29.1x`）** | 持平 |
-| 自动化测试通过数 | — | `10/10` | **`13/13`**（含 `MtA`、`RGB565`、旋转、键盘、行距拷贝） | 增强 |
+- 替代全志板端 `linuxfb_linux.go` + 整屏 `copyRGBAtoBGRA` 拷贝：改走 **Disp2 + ION/dma-heap 双缓冲 + AVX2/SWAR 差分上传**，重复静止帧零翻页。
+- `LegacyTester`：直接匹配 `Mygo v0.7.x`（如 `A133BMS/mygo-ui` 的 `*ui.Tester`）。
+- `PointTester[P ~struct{ X, Y float32 }]`：泛型直接匹配最新版 `Mygo`（带 `ui.Point` 的 `*ui.Tester`）。
+
+```go
+package main
+
+import (
+    "context"
+    "os/signal"
+    "syscall"
+
+    "github.com/egoist/mygo/ui"
+    solion "github.com/iwen-conf/solion/bindings/mygo"
+)
+
+func runOnBoard(view func()) error {
+    eng, err := solion.Open(solion.Config{
+        Backend:     solion.BackendAuto,         // Disp2 -> DRM/KMS -> fbdev
+        PresentMode: solion.PresentDirectDmaBuf, // 默认零阴影堆缓冲
+        TargetFPS:   60,
+    })
+    if err != nil {
+        return err
+    }
+    defer eng.Close()
+
+    ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+    defer stop()
+
+    // 旧版 Mygo v0.7.x (如 A133BMS/mygo-ui)：
+    // tester := ui.NewTester(view, 1024, 600)
+    // return solion.RunLegacyTester(ctx, eng, tester, solion.LoopOptions{TargetFPS: 60})
+
+    // 最新版 Mygo (ui.Point)：
+    tester := ui.NewTester(view, 1024, 600)
+    return solion.RunPointTester[ui.Point](ctx, eng, tester, solion.LoopOptions{TargetFPS: 60})
+}
+```
+
+> 若通过 `SOLION_REQUIRE_NATIVE=1` 强制走原生库，`Open` 在找不到 `libsolion.{so,dylib}` 时直接报错；在无预编译动态库的开发机测试 `BackendHeadless` 时会自动走纯 Go 无头回退。
 
 ---
 
-## 快速接入
+## 快速接入通用 Rust 2D / 自定义渲染器
 
 ```toml
 [dependencies]
-solion = { git = "https://github.com/iwen-conf/solion", tag = "v0.3.0" }
+solion = { git = "https://github.com/iwen-conf/solion", tag = "v0.4.0", default-features = false }
+```
+
+```rust
+use solion::{
+    DamageRegion, DisplayBackend, FrameComposer, PremulColor, PresentMode, Rect, SolionConfig,
+    SolionRunner,
+};
+
+let cfg = SolionConfig {
+    backend: DisplayBackend::Auto,
+    present_mode: PresentMode::DirectDmaBuf,
+    ..Default::default()
+};
+let mut runner = SolionRunner::open(cfg)?;
+runner.composer.render_canvas(None, |cv| {
+    cv.clear(PremulColor::opaque(10, 18, 38));
+    cv.draw_rounded_rect([24, 24, 1000, 110], [12; 4], PremulColor::opaque(22, 34, 62));
+    cv.fill_rect(Rect::new(40, 140, 300, 120), PremulColor::from_rgba(14, 165, 233, 160));
+    DamageRegion::full(cv.width as u32, cv.height as u32)
+})?;
+```
+
+也可直接调用 `runner.present_rgba(...)` / `runner.present_bgra(...)` 对接 `tiny-skia`、`embedded-graphics` 或自研帧缓冲。
+
+---
+
+## 快速接入 Slint `=1.19.1`
+
+```toml
+[dependencies]
+solion = { git = "https://github.com/iwen-conf/solion", tag = "v0.4.0" }
 slint = { version = "=1.19.1", default-features = false, features = ["compat-1-2", "std", "renderer-software"] }
 ```
 
@@ -74,7 +141,7 @@ slint = { version = "=1.19.1", default-features = false, features = ["compat-1-2
 use solion::{DisplayBackend, PresentMode, RenderingRotation, SolionPlatformBuilder};
 
 let platform = SolionPlatformBuilder::new()
-    .with_display_backend(DisplayBackend::Auto) // T113 走 Disp2，其他 Linux 5.x 自动降级 DRM / fbdev
+    .with_display_backend(DisplayBackend::Auto)
     .with_present_mode(PresentMode::DirectDmaBuf)
     .with_rotation(RenderingRotation::NoRotation)
     .with_touch_swap_xy(false)
@@ -86,40 +153,103 @@ i_slint_core::platform::set_platform(Box::new(platform))?;
 
 ---
 
-## 环境变量说明
+## 快速接入 C / C++ / Zig FFI
 
-| 环境变量 | 默认值 | 说明 |
+完整 ANSI C 头文件内嵌于 `solion::capi::C_HEADER`（ABI 版本 `SOLION_ABI_VERSION = 1`），全部函数仅传递标量与指针，兼容 32 位 `linux/arm`（T113）、64 位 `linux/arm64`（A133/RK3506）与 `amd64`：
+
+- 生命周期：`solion_abi_version`、`solion_open`、`solion_close`、`solion_dimensions`、`solion_backend_name`
+- 事件循环：`solion_wake`、`solion_request_quit`、`solion_poll_events`、`solion_wait_and_poll`
+- 差分提交：`solion_present_rgba`、`solion_present_bgra`、`solion_front_pixels_copy`、`solion_flip_count`
+- 诊断测试：`solion_inject_touch_test`、`solion_last_error`
+
+---
+
+## 四级显示通道与输入兼容
+
+| 优先级 | 通道 | 适用板卡 / 内核 | 说明 |
+| --- | --- | --- | --- |
+| 1 | `Disp2Display`（`/dev/disp`） | 全志 T113 / D1 / A133 / H616 / T507 | **T113 下严格零 `/dev/fb0`**；8 字节对齐 `disp_layer_config2`；自动探测 `/dev/ion` 多 heap 及 Linux 5.6+ `/dev/dma_heap/*` |
+| 2 | `DrmDumbDisplay`（`/dev/dri/card0..3`） | 通用 Linux 5.x KMS 板卡 | 纯 `libc` 双缓冲 dumb-buffer，零 `libdrm` C 依赖 |
+| 3 | `LinuxFbFallbackDisplay`（`/dev/fb0`） | 无 Disp2 也无 DRM 的老旧板卡 | 设 `SOLION_BACKEND_NO_FB0=1` 可硬禁用；支持 32/24/16bpp 及双页 `FBIOPAN_DISPLAY` |
+| 4 | `HeadlessDisplay` | CI / 开发机无屏幕环境 | 通过 `SOLION_BACKEND=headless` 或 `SOLION_HEADLESS=WxH` 启用 |
+
+- **触摸与键盘**：支持 MT-B、MT-A（修复 T113 `gt9xxnew_ts` 抬手空包卡死）、Single-Touch、防加速度计误触、`swap_xy` + `0/90/180/270` 软旋转联动、零 `xkbcommon` 的 GPIO/USB 键盘映射、`event0..63` `inotify` 零轮询热插拔，以及 `ppoll` `ENOSYS` 自动降级 `poll`。
+
+---
+
+## 实测数据（`luwen@192.168.0.60`，x86_64 Linux release）
+
+> 全志 T113 / A133 实体板端实测尚未执行（`NOT_RUN`），将交叉编译产物上板即可采集真机耗时。
+
+### 1. Slint `=1.19.1` 基准（`t113_bench --bench`，对比 `v0.3.0` 零回退）
+
+| 指标项 | 旧基准（`linuxfb` / 全屏拷 / 17ms 轮询） | `solion v0.3.0` | `solion v0.4.0` |
+| --- | --- | --- | --- |
+| 默认像素缓冲堆内存（`1024×600`） | `2,400.0 KB` | `0.0 KB` | **`0.0 KB`** |
+| 空闲期每秒定时唤醒 | `62.5 次/秒` | `0.0 次/秒` | **`0.0 次/秒`** |
+| 目标 60 FPS 调度精度（10 万帧抖动） | `58.82 FPS` | `60.00 FPS`（`0 ns` 漂移） | **`60.00 FPS`（`0 ns` 漂移）** |
+| 双页脏区规划 `damage_plan_2page` | `953.8 ns` | `25.3 ns` | **`31.5 ns`（`30.3x`）** |
+| 1024px 半透明填充 `span_blend_1024px` | `1,312.8 ns` | `424.3 ns` | **`428.1 ns`（`3.07x`）** |
+| 256 字形贴图 `glyph_256_blit` | `228.8 us` | `64.6 us` | **`66.9 us`（`3.42x`）** |
+| 无关输入门控跳过 `unnecessary_render_skip` | `2,139.2 us` | `11.95 us` | **`12.36 us`（`173x`）** |
+| 强制静止跳过 `forced_skip_us` | `2,139.2 us` | `26.50 us` | **`27.04 us`（`79x`）** |
+| Tab 0 宽进度条+HUD 更新 `partial_bar_us` | `2,139.2 us` | `54.2 us` | **`55.5 us`（`38.5x`）** |
+| Tab 0 全屏重绘（Amdahl 上限） | `2,139.2 us` | `1,927.7 us` | **`1,961.3 us`（`1.09x`）** |
+| 24 行 BMS 页整帧 / 状态灯局部更新 | `1,229.5 us` | `739.1 / 41.8 us` | **`750.0 / 43.0 us`（`1.64x / 28.6x`）** |
+
+### 2. 零 Slint 通用 `Canvas2d` 与 Mygo `RGBA`/`BGRA` 差分基准（`universal_mygo_demo --bench`，`1024×600`）
+
+| 场景 | 中位耗时 | 说明 |
 | --- | --- | --- |
-| `SLINT_DISP2_BACKEND` | `auto` | `auto`（`Disp2 -> DRM -> fbdev`）、`disp2`、`drm`、`fbdev`、`headless` |
-| `SLINT_BACKEND_NO_FB0` | `0` | 设为 `1`/`true` 时禁止 `auto` 模式回退到 `/dev/fb0` |
-| `SLINT_DISP2_PRESENT_MODE` | `direct` | 默认 `DirectDmaBuf`（零阴影缓冲堆内存）；设为 `shadow` 切回 `ShadowDirty` |
-| `SLINT_ION_HEAP` | `system` | `system` / `cma` / `carveout`，同时作用于 `/dev/ion` 与 `/dev/dma_heap/*` |
-| `SLINT_DISP2_SCREEN` / `CHANNEL` / `LAYER` / `ZORDER` | `0 / 1 / 1 / 20` | 覆盖 Disp2 屏幕与图层号 |
-| `SLINT_DISP2_SIZE` / `SLINT_HEADLESS` | 自动探测 | 指定分辨率，格式 `WxH`（如 `1024x600`） |
-| `SLINT_DISP2_ROTATION` | `0` | `0` / `90` / `180` / `270`，联动旋转渲染输出与触摸坐标 |
-| `SLINT_DRM_CARD` / `SLINT_FBDEV_PATH` | 自动探测 | 显式指定 `/dev/dri/cardN` 或 `/dev/fbN` |
-| `SLINT_INPUT_DEVICES` | 自动发现 | 逗号分隔的输入节点列表（如 `/dev/input/touchscreen0,/dev/input/event4`） |
-| `SLINT_INPUT_SWAP_XY` / `INVERT_X` / `INVERT_Y` | `0` | 触摸轴交换与翻转 |
-| `SLINT_TOUCH_MIN_X/MAX_X/MIN_Y/MAX_Y` | 设备上报值 | 手动覆盖触摸标定范围 |
-| `SLINT_FONT_PATH` | 自动发现 | 显式加载指定 TTF/TTC/OTF 字体 |
-| `SLINT_DISP2_LOG_EVERY` | 关闭 | 每 `N` 帧打印一次耗时、间隔与脏字节数 |
-| `SLINT_SHOW_CURSOR` | `1` | 设为 `0`/`false` 时禁用 USB 鼠标软件光标 |
+| `canvas2d_full_us` | **`522.7 us`** | 整屏清屏 + 圆角卡片 + 半透明大矩形（`DirectDmaBuf`） |
+| `mygo_rgba_skip_us` | **`173.8 us`** | 整帧 `2.4 MB` RGBA 扫描比对无变化后零翻页跳过（AVX2） |
+| `mygo_rgba_hud_diff_us` | **`6.1 us`** | `240×40` Mygo `*image.RGBA` 局部 HUD 通道转换与差分上传 |
+| `mygo_bgra_hud_diff_us` | **`6.0 us`** | `240×40` Mygo `DamageSurface` BGRA 局部差分上传 |
+
+### 3. 自动化测试
+
+- Rust：`12` 单元测试 + `2` 通用/Mygo 管线 + `1` C-ABI 全生命周期 + `2` Slint 管线 = **`17/17` 通过**（`--no-default-features` 下 `14/14` 通过）。
+- Go（`bindings/mygo`，`CGO_ENABLED=0`）：`SOLION_REQUIRE_NATIVE=1` 直连 `libsolion.so` 实测 **`3/3` 通过（`0.126s`）**。
+
+---
+
+## 环境变量说明（优先 `SOLION_*`，向后兼容 `SLINT_*`）
+
+| 环境变量 | 兼容别名 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `SOLION_BACKEND` | `SLINT_DISP2_BACKEND` | `auto` | `auto`、`disp2`、`drm`、`fbdev`、`headless` |
+| `SOLION_BACKEND_NO_FB0` | `SLINT_BACKEND_NO_FB0` | `0` | 设为 `1`/`true` 时禁止 `auto` 回退到 `/dev/fb0` |
+| `SOLION_PRESENT_MODE` | `SLINT_DISP2_PRESENT_MODE` | `direct` | `direct`（`DirectDmaBuf`）或 `shadow`（`ShadowDirty`） |
+| `SOLION_SCREEN` / `CHANNEL` / `LAYER` / `ZORDER` | `SLINT_DISP2_*` | `0 / 1 / 1 / 20` | 覆盖 Disp2 屏幕与图层参数 |
+| `SOLION_SIZE` / `SOLION_HEADLESS` | `SLINT_DISP2_SIZE` / `SLINT_HEADLESS` | 自动探测 | 指定分辨率 `WxH` |
+| `SOLION_ROTATION` | `SLINT_DISP2_ROTATION` | `0` | `0` / `90` / `180` / `270`，联动画面与触摸坐标 |
+| `SOLION_INPUT_DEVICES` | `SLINT_INPUT_DEVICES` | 自动发现 | 逗号分隔输入节点路径 |
+| `SOLION_INPUT_SWAP_XY` / `INVERT_X` / `INVERT_Y` | `SLINT_INPUT_*` | `0` | 触摸轴交换与翻转 |
+| `SOLION_TOUCH_MIN_X/MAX_X/MIN_Y/MAX_Y` | `SLINT_TOUCH_*` | 设备上报值 | 覆盖触摸标定范围 |
+| `SOLION_SHOW_CURSOR` | `SLINT_SHOW_CURSOR` | `1` | 设为 `0`/`false` 禁用软件光标 |
+| `SOLION_LOG_EVERY` | `SLINT_DISP2_LOG_EVERY` | 关闭 | 每 `N` 帧打印遥测日志 |
+| `MYGO_NATIVE_SOLION` / `SOLION_LIB_PATH` | — | 自动搜索 | 显式指定 `libsolion.{so,dylib}` 路径 |
+| `SOLION_REQUIRE_NATIVE` | — | `0` | 设为 `1` 时禁止无头纯 Go 回退 |
 
 ---
 
 ## 多架构交叉编译
 
-已在远端 `.60` 全部通过编译验证的 Linux 5.x 目标矩阵：
+已在远端 `.60` 验证通过：
 
 ```bash
-# 全志 T113 (32 位 ARMv7 musl 静态链接)
-cargo zigbuild --release --lib --example t113_bench --target armv7-unknown-linux-musleabihf
+# 完整 Rust crate（含 Slint）三端 musl check
+cargo check --target armv7-unknown-linux-musleabihf --target aarch64-unknown-linux-musl --target x86_64-unknown-linux-musl
 
-# 64 位 ARM Linux 5.x 板卡 (A133 / H616 / RK3568 / RK3588 等)
-cargo zigbuild --release --lib --target aarch64-unknown-linux-musl
+# 零 Slint C-ABI（solion-capi）三端 musl check & 动态库（x86_64: 603 KB, arm64-gnu: 439 KB）
+cargo check -p solion-capi --target armv7-unknown-linux-musleabihf --target aarch64-unknown-linux-musl --target x86_64-unknown-linux-musl
+cargo build --release -p solion-capi
+cargo zigbuild --release -p solion-capi --target aarch64-unknown-linux-gnu
 
-# x86_64 Linux 5.x 工控机静态链接
-cargo zigbuild --release --lib --target x86_64-unknown-linux-musl
+# Mygo Go 绑定零 CGO 交叉编译（32 位 ARMv7 T113 & 64 位 ARM64 A133）
+cd bindings/mygo
+GOOS=linux GOARCH=arm CGO_ENABLED=0 go test -c -o /tmp/solion_mygo_armv7.test .
+GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go test -c -o /tmp/solion_mygo_arm64.test .
 ```
 
 ## 开源协议

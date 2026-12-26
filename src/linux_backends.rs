@@ -363,6 +363,9 @@ fn find_drm_output(fd: std::os::fd::RawFd) -> io::Result<(u32, u32, DrmModeInfo)
 }
 
 impl DisplaySurface for DrmDumbDisplay {
+    fn backend_name(&self) -> &'static str {
+        "drm"
+    }
     fn width(&self) -> u32 {
         self.width
     }
@@ -646,6 +649,9 @@ impl LinuxFbFallbackDisplay {
 }
 
 impl DisplaySurface for LinuxFbFallbackDisplay {
+    fn backend_name(&self) -> &'static str {
+        "fbdev"
+    }
     fn width(&self) -> u32 {
         self.width
     }

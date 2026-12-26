@@ -1,280 +1,212 @@
-//! Slint `Platform` backed by Sunxi Disp2 + ION DMA-BUF and a phase-locked 60 Hz frame pacer.
+//! Framework-agnostic [`SolionConfig`], [`SolionWaker`], [`SolionRunner`], & optional Slint `Platform`.
 
-use std::cell::RefCell;
 use std::os::fd::RawFd;
-use std::path::{Path, PathBuf};
-use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Instant;
 
-use i_slint_core::api::{EventLoopError, LogicalSize, PlatformError};
-use i_slint_core::platform::{Clipboard, EventLoopProxy, Platform, WindowAdapter, WindowEvent};
-use i_slint_core::renderer::RendererSealed;
-use i_slint_renderer_software::RenderingRotation;
-
+use crate::damage::{Point, Rect};
 use crate::disp2::{Disp2Config, DisplayBackend, DisplaySurface, HeadlessDisplay, open_display};
 use crate::error::Error;
-use crate::input::{InputConfig, InputManager};
+use crate::input::{InputConfig, InputEvent, InputManager};
+use crate::pixel::Rotation;
 use crate::scheduler::{FramePacer, wait_fds};
-use crate::window::{FrameTelemetry, PresentMode, SolionWindowAdapter};
+use crate::window::{FrameComposer, FrameTelemetry, PresentMode};
 
 fn elapsed_ns(c: &Instant) -> u64 {
     c.elapsed().as_nanos().min(u64::MAX as u128) as u64
 }
 
+/// Framework-agnostic configuration for [`SolionRunner`].
+#[derive(Clone, Debug)]
+pub struct SolionConfig {
+    pub backend: DisplayBackend,
+    pub present_mode: PresentMode,
+    pub rotation: Rotation,
+    pub disp2: Disp2Config,
+    pub input: InputConfig,
+    pub target_fps: u32,
+    pub show_cursor: bool,
+    pub headless_size: Option<(u32, u32)>,
+}
+
+impl Default for SolionConfig {
+    fn default() -> Self {
+        let cursor = std::env::var("SOLION_SHOW_CURSOR")
+            .or_else(|_| std::env::var("SLINT_SHOW_CURSOR"))
+            .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+            .unwrap_or(true);
+        Self {
+            backend: DisplayBackend::from_env(),
+            present_mode: PresentMode::from_env(),
+            rotation: Rotation::from_env(),
+            disp2: Disp2Config::default(),
+            input: InputConfig::default(),
+            target_fps: 60,
+            show_cursor: cursor,
+            headless_size: None,
+        }
+    }
+}
+
+/// Thread-safe `eventfd` wakeup and quit handle shared by `SolionRunner`, Slint, and C-ABI/Mygo.
 #[derive(Clone)]
-struct SolionProxy {
+pub struct SolionWaker {
     quit: Arc<AtomicBool>,
-    tx: Sender<Box<dyn FnOnce() + Send>>,
     fd: RawFd,
 }
 
-impl SolionProxy {
-    fn wake(&self) -> Result<(), EventLoopError> {
+impl SolionWaker {
+    pub(crate) fn new(quit: Arc<AtomicBool>, fd: RawFd) -> Self {
+        Self { quit, fd }
+    }
+
+    pub fn wake(&self) -> Result<(), Error> {
         let v: u64 = 1;
         if unsafe { libc::write(self.fd, (&v as *const u64).cast(), 8) } < 0 {
-            Err(EventLoopError::EventLoopTerminated)
+            Err(Error::Io(std::io::Error::last_os_error()))
         } else {
             Ok(())
         }
     }
-}
 
-impl EventLoopProxy for SolionProxy {
-    fn quit_event_loop(&self) -> Result<(), EventLoopError> {
+    pub fn request_quit(&self) -> Result<(), Error> {
         self.quit.store(true, Ordering::Relaxed);
         self.wake()
     }
-    fn invoke_from_event_loop(&self, f: Box<dyn FnOnce() + Send>) -> Result<(), EventLoopError> {
-        self.tx
-            .send(f)
-            .map_err(|_| EventLoopError::EventLoopTerminated)?;
-        self.wake()
+
+    pub fn quit_requested(&self) -> bool {
+        self.quit.load(Ordering::Relaxed)
     }
 }
 
-enum FontSrc {
-    Mem(&'static [u8]),
-    File(PathBuf),
-}
-type TelCb = Box<dyn FnMut(FrameTelemetry)>;
-
-macro_rules! setter {
-    ($f:ident, $k:ident : $t:ty) => {
-        pub fn $f(mut self, v: $t) -> Self {
-            self.$k = v;
-            self
-        }
-    };
-    ($f:ident, $a:ident . $b:ident : $t:ty) => {
-        pub fn $f(mut self, v: $t) -> Self {
-            self.$a.$b = v;
-            self
-        }
-    };
-}
-
-pub struct SolionPlatformBuilder {
-    present_mode: PresentMode,
-    backend: DisplayBackend,
-    rotation: RenderingRotation,
-    disp2_config: Disp2Config,
-    input_config: InputConfig,
-    show_cursor: bool,
-    target_fps: u32,
-    design_size: Option<(f32, f32)>,
-    fonts: Vec<FontSrc>,
-    tel_cb: RefCell<Option<TelCb>>,
-    log_every: Option<u64>,
-}
-
-fn env_rotation() -> RenderingRotation {
-    match std::env::var("SLINT_DISP2_ROTATION")
-        .unwrap_or_default()
-        .trim()
-    {
-        "90" => RenderingRotation::Rotate90,
-        "180" => RenderingRotation::Rotate180,
-        "270" => RenderingRotation::Rotate270,
-        _ => RenderingRotation::NoRotation,
-    }
-}
-
-fn rot_deg(r: RenderingRotation) -> u16 {
-    match r {
-        RenderingRotation::Rotate90 => 90,
-        RenderingRotation::Rotate180 => 180,
-        RenderingRotation::Rotate270 => 270,
-        _ => 0,
-    }
-}
-
-impl Default for SolionPlatformBuilder {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl SolionPlatformBuilder {
-    pub fn new() -> Self {
-        let cursor = std::env::var("SLINT_SHOW_CURSOR")
-            .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
-            .unwrap_or(true);
-        let log_every = std::env::var("SLINT_DISP2_LOG_EVERY")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .filter(|&n| n > 0);
-        Self {
-            present_mode: PresentMode::from_env(),
-            backend: DisplayBackend::from_env(),
-            rotation: env_rotation(),
-            disp2_config: Disp2Config::default(),
-            input_config: InputConfig::default(),
-            show_cursor: cursor,
-            target_fps: 60,
-            design_size: None,
-            fonts: Vec::new(),
-            tel_cb: RefCell::new(None),
-            log_every,
-        }
-    }
-    setter!(with_present_mode, present_mode: PresentMode);
-    setter!(with_display_backend, backend: DisplayBackend);
-    setter!(with_rotation, rotation: RenderingRotation);
-    setter!(with_disp2_config, disp2_config: Disp2Config);
-    setter!(with_disable_legacy_fb0, disp2_config.disable_legacy_fb0_layer: Option<(u32, u32)>);
-    setter!(with_input_config, input_config: InputConfig);
-    setter!(with_input_autodiscovery, input_config.autodiscovery: bool);
-    setter!(with_touch_swap_xy, input_config.swap_xy: bool);
-    setter!(with_input_whitelist, input_config.whitelist: Vec<String>);
-    setter!(with_input_blacklist, input_config.blacklist: Vec<String>);
-    setter!(with_show_cursor, show_cursor: bool);
-    setter!(with_target_fps, target_fps: u32);
-    pub fn with_channel_layer(mut self, ch: u32, lyr: u32, z: u8) -> Self {
-        (
-            self.disp2_config.channel,
-            self.disp2_config.layer_id,
-            self.disp2_config.zorder,
-        ) = (ch, lyr, z);
-        self
-    }
-    pub fn with_design_size(mut self, w: f32, h: f32) -> Self {
-        self.design_size = Some((w, h));
-        self
-    }
-    pub fn with_font_bytes(mut self, d: &'static [u8]) -> Self {
-        self.fonts.push(FontSrc::Mem(d));
-        self
-    }
-    pub fn with_font_path(mut self, p: impl Into<PathBuf>) -> Self {
-        self.fonts.push(FontSrc::File(p.into()));
-        self
-    }
-    pub fn with_telemetry_callback(self, cb: impl FnMut(FrameTelemetry) + 'static) -> Self {
-        *self.tel_cb.borrow_mut() = Some(Box::new(cb));
-        self
-    }
-    pub fn build(self) -> Result<SolionPlatform, Error> {
-        SolionPlatform::make(self, None)
-    }
-    pub fn build_headless(self, w: u32, h: u32) -> Result<SolionPlatform, Error> {
-        SolionPlatform::make(self, Some((w, h)))
-    }
-}
-
-pub struct SolionPlatform {
-    b: SolionPlatformBuilder,
-    headless: Option<(u32, u32)>,
-    adapter: RefCell<Option<Rc<SolionWindowAdapter>>>,
-    input: RefCell<Option<InputManager>>,
-    clipboard: RefCell<[Option<String>; 2]>,
+/// Framework-agnostic runtime combining [`FrameComposer`], [`InputManager`], [`FramePacer`],
+/// and zero-polling `eventfd` + `ppoll` waiting.
+pub struct SolionRunner {
+    pub composer: FrameComposer,
+    pub input: InputManager,
+    pub pacer: FramePacer,
+    pub show_cursor: bool,
     event_fd: RawFd,
     quit: Arc<AtomicBool>,
-    rx: Receiver<Box<dyn FnOnce() + Send>>,
-    proxy: SolionProxy,
+    waker: SolionWaker,
+    clock: Instant,
+    poll_fds: Vec<libc::pollfd>,
 }
 
-impl SolionPlatform {
-    pub fn new() -> Result<Self, Error> {
-        SolionPlatformBuilder::new().build()
-    }
-    pub fn adapter(&self) -> Option<Rc<SolionWindowAdapter>> {
-        self.adapter.borrow().clone()
-    }
-
-    fn make(b: SolionPlatformBuilder, headless: Option<(u32, u32)>) -> Result<Self, Error> {
+impl SolionRunner {
+    pub fn open(cfg: SolionConfig) -> Result<Self, Error> {
+        let surface: Box<dyn DisplaySurface> = match cfg.headless_size {
+            Some((w, h)) => Box::new(HeadlessDisplay::new(w, h)?),
+            None => open_display(cfg.backend, &cfg.disp2)?,
+        };
+        let (pw, ph) = (surface.width(), surface.height());
+        let mut inp_cfg = cfg.input;
+        inp_cfg.rotation_deg = cfg.rotation.degrees();
+        let input = if cfg.headless_size.is_some() || cfg.backend == DisplayBackend::Headless {
+            InputManager::empty(pw, ph, 1.0)
+        } else {
+            InputManager::new(pw, ph, 1.0, inp_cfg)
+        };
         let event_fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
         if event_fd == -1 {
             return Err(Error::Io(std::io::Error::last_os_error()));
         }
-        let (tx, rx) = channel();
         let quit = Arc::new(AtomicBool::new(false));
-        let proxy = SolionProxy {
-            quit: quit.clone(),
-            tx,
-            fd: event_fd,
-        };
+        let waker = SolionWaker::new(quit.clone(), event_fd);
         Ok(Self {
-            b,
-            headless,
-            adapter: RefCell::new(None),
-            input: RefCell::new(None),
-            clipboard: RefCell::new([None, None]),
+            composer: FrameComposer::new(surface, cfg.present_mode),
+            input,
+            pacer: FramePacer::with_fps(cfg.target_fps),
+            show_cursor: cfg.show_cursor,
             event_fd,
             quit,
-            rx,
-            proxy,
+            waker,
+            clock: Instant::now(),
+            poll_fds: Vec::with_capacity(8),
         })
     }
 
-    fn step_render(
-        &self,
-        a: &SolionWindowAdapter,
-        inp: &InputManager,
-        cur: bool,
-        clk: &Instant,
-        pacer: &mut FramePacer,
-    ) {
-        if !pacer.should_render(elapsed_ns(clk)) {
-            return;
-        }
-        a.needs_redraw.set(false);
-        let tel = a
-            .render_frame(cur.then(|| inp.pointer_position()))
-            .map_err(|e| {
-                tracing::error!("Render error: {e}");
-                a.needs_redraw.set(true);
-                e
-            })
-            .ok();
-        pacer.on_rendered(
-            elapsed_ns(clk),
-            a.needs_redraw.get() || a.window.has_active_animations(),
-        );
-        if let Some(t) = tel {
-            if let Some(n) = self.b.log_every
-                && t.frame_index.is_multiple_of(n)
+    pub fn waker(&self) -> SolionWaker {
+        self.waker.clone()
+    }
+    pub fn width(&self) -> u32 {
+        self.composer.width()
+    }
+    pub fn height(&self) -> u32 {
+        self.composer.height()
+    }
+    pub fn stride_pixels(&self) -> usize {
+        self.composer.stride_pixels()
+    }
+    pub fn backend_name(&self) -> &'static str {
+        self.composer.backend_name()
+    }
+    pub fn cursor_position(&self) -> Option<Point> {
+        (self.show_cursor && self.input.has_pointer_device()).then(|| self.input.pointer_position())
+    }
+    pub fn quit_requested(&self) -> bool {
+        self.quit.load(Ordering::Relaxed)
+    }
+
+    pub fn poll_events(&mut self, out: &mut Vec<InputEvent>) {
+        self.input.poll_events_into(out);
+    }
+
+    /// Blocks via `ppoll` until input arrives, `waker.wake()` fires, or `timeout_ns` expires,
+    /// then drains pending input events into `out`.
+    pub fn wait_and_poll(&mut self, timeout_ns: Option<u64>, out: &mut Vec<InputEvent>) -> bool {
+        self.input.fill_poll_fds(&mut self.poll_fds, self.event_fd);
+        let now = elapsed_ns(&self.clock);
+        let timer_dl = timeout_ns.map(|d| now.saturating_add(d));
+        let wait_ns = self.pacer.poll_timeout_ns(now, timer_dl);
+        let rc = wait_fds(&mut self.poll_fds, wait_ns);
+        if rc > 0 {
+            self.input.handle_poll_revents(&self.poll_fds);
+            if self
+                .poll_fds
+                .last()
+                .is_some_and(|p| p.fd == self.event_fd && p.revents & libc::POLLIN != 0)
             {
-                tracing::info!(
-                    "f={} {:?} ok={} r={:.2}ms p={:.2}ms d={}B",
-                    t.frame_index,
-                    t.mode,
-                    t.presented,
-                    t.render_ms(),
-                    t.present_ms(),
-                    t.dirty_bytes
-                );
-            }
-            if let Some(cb) = self.b.tel_cb.borrow_mut().as_mut() {
-                cb(t);
+                let mut v = 0u64;
+                while unsafe { libc::read(self.event_fd, (&mut v as *mut u64).cast(), 8) } < 0
+                    && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR)
+                {
+                }
             }
         }
+        self.input.poll_events_into(out);
+        !self.quit.load(Ordering::Relaxed)
+    }
+
+    pub fn present_rgba(
+        &mut self,
+        rgba: &[u8],
+        byte_stride: usize,
+        width: u32,
+        height: u32,
+        damage: Option<&[Rect]>,
+    ) -> Result<FrameTelemetry, Error> {
+        let cur = self.cursor_position();
+        self.composer
+            .present_rgba(rgba, byte_stride, width, height, damage, cur)
+    }
+
+    pub fn present_bgra(
+        &mut self,
+        bgra: &[u8],
+        byte_stride: usize,
+        width: u32,
+        height: u32,
+        damage: Option<&[Rect]>,
+    ) -> Result<FrameTelemetry, Error> {
+        let cur = self.cursor_position();
+        self.composer
+            .present_bgra(bgra, byte_stride, width, height, damage, cur)
     }
 }
 
-impl Drop for SolionPlatform {
+impl Drop for SolionRunner {
     fn drop(&mut self) {
         if self.event_fd != -1 {
             unsafe { libc::close(self.event_fd) };
@@ -282,194 +214,444 @@ impl Drop for SolionPlatform {
     }
 }
 
-impl Platform for SolionPlatform {
-    fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
-        let surface: Box<dyn DisplaySurface> = match self.headless {
-            Some((w, h)) => Box::new(
-                HeadlessDisplay::new(w, h).map_err(|e| PlatformError::Other(e.to_string()))?,
-            ),
-            None => open_display(self.b.backend, &self.b.disp2_config)
-                .map_err(|e| PlatformError::Other(format!("display open failed: {e}")))?,
+#[cfg(feature = "slint")]
+mod slint_platform {
+    use std::cell::RefCell;
+    use std::path::{Path, PathBuf};
+    use std::rc::Rc;
+    use std::sync::mpsc::{Receiver, Sender, channel};
+
+    use i_slint_core::api::{EventLoopError, LogicalSize, PlatformError};
+    use i_slint_core::platform::{Clipboard, EventLoopProxy, Platform, WindowAdapter, WindowEvent};
+    use i_slint_core::renderer::RendererSealed;
+    use i_slint_renderer_software::RenderingRotation;
+
+    use super::*;
+    use crate::window::SolionWindowAdapter;
+
+    #[derive(Clone)]
+    struct SolionProxy {
+        waker: SolionWaker,
+        tx: Sender<Box<dyn FnOnce() + Send>>,
+    }
+
+    impl EventLoopProxy for SolionProxy {
+        fn quit_event_loop(&self) -> Result<(), EventLoopError> {
+            self.waker
+                .request_quit()
+                .map_err(|_| EventLoopError::EventLoopTerminated)
+        }
+        fn invoke_from_event_loop(
+            &self,
+            f: Box<dyn FnOnce() + Send>,
+        ) -> Result<(), EventLoopError> {
+            self.tx
+                .send(f)
+                .map_err(|_| EventLoopError::EventLoopTerminated)?;
+            self.waker
+                .wake()
+                .map_err(|_| EventLoopError::EventLoopTerminated)
+        }
+    }
+
+    enum FontSrc {
+        Mem(&'static [u8]),
+        File(PathBuf),
+    }
+    type TelCb = Box<dyn FnMut(FrameTelemetry)>;
+
+    macro_rules! setter {
+        ($f:ident, $k:ident : $t:ty) => {
+            pub fn $f(mut self, v: $t) -> Self {
+                self.$k = v;
+                self
+            }
         };
-        let (pw, ph) = (surface.width(), surface.height());
-        let (w, h) = if matches!(
-            self.b.rotation,
-            RenderingRotation::Rotate90 | RenderingRotation::Rotate270
-        ) {
-            (ph, pw)
-        } else {
-            (pw, ph)
+        ($f:ident, $a:ident . $b:ident : $t:ty) => {
+            pub fn $f(mut self, v: $t) -> Self {
+                self.$a.$b = v;
+                self
+            }
         };
-        let env_sz = || {
-            Some((
-                std::env::var("SLINT_DESIGN_WIDTH").ok()?.parse().ok()?,
-                std::env::var("SLINT_DESIGN_HEIGHT").ok()?.parse().ok()?,
-            ))
-        };
-        let (dw, dh) = self
-            .b
-            .design_size
-            .or_else(env_sz)
-            .unwrap_or((w as f32, h as f32));
-        let (dw, dh) = if dw.is_finite() && dh.is_finite() && dw > 0.0 && dh > 0.0 {
-            (dw, dh)
-        } else {
-            (w as f32, h as f32)
-        };
-        let scale = if (dw - w as f32).abs() > f32::EPSILON || (dh - h as f32).abs() > f32::EPSILON
-        {
-            (w as f32 / dw).min(h as f32 / dh).max(0.01)
-        } else {
-            1.0
-        };
-        let mut inp_cfg = self.b.input_config.clone();
-        inp_cfg.rotation_deg = rot_deg(self.b.rotation);
-        let mgr = if self.headless.is_some() {
-            InputManager::empty(pw, ph, scale)
-        } else {
-            InputManager::new(pw, ph, scale, inp_cfg)
-        };
-        *self.input.borrow_mut() = Some(mgr);
-        let a =
-            SolionWindowAdapter::new(surface, self.b.present_mode).map_err(PlatformError::from)?;
-        a.renderer.set_rendering_rotation(self.b.rotation);
-        for f in &self.b.fonts {
-            let r = match f {
-                FontSrc::Mem(d) => a.renderer.register_font_from_memory(d),
-                FontSrc::File(p) => a.renderer.register_font_from_path(p),
-            };
-            if let Err(e) = r {
-                tracing::warn!("Font register failed: {e}");
+    }
+
+    pub struct SolionPlatformBuilder {
+        present_mode: PresentMode,
+        backend: DisplayBackend,
+        rotation: RenderingRotation,
+        disp2_config: Disp2Config,
+        input_config: InputConfig,
+        show_cursor: bool,
+        target_fps: u32,
+        design_size: Option<(f32, f32)>,
+        fonts: Vec<FontSrc>,
+        tel_cb: RefCell<Option<TelCb>>,
+        log_every: Option<u64>,
+    }
+
+    impl Default for SolionPlatformBuilder {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    impl SolionPlatformBuilder {
+        pub fn new() -> Self {
+            let cursor = std::env::var("SOLION_SHOW_CURSOR")
+                .or_else(|_| std::env::var("SLINT_SHOW_CURSOR"))
+                .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+                .unwrap_or(true);
+            let log_every = std::env::var("SOLION_LOG_EVERY")
+                .or_else(|_| std::env::var("SLINT_DISP2_LOG_EVERY"))
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .filter(|&n| n > 0);
+            Self {
+                present_mode: PresentMode::from_env(),
+                backend: DisplayBackend::from_env(),
+                rotation: Rotation::from_env().into(),
+                disp2_config: Disp2Config::default(),
+                input_config: InputConfig::default(),
+                show_cursor: cursor,
+                target_fps: 60,
+                design_size: None,
+                fonts: Vec::new(),
+                tel_cb: RefCell::new(None),
+                log_every,
             }
         }
-        let env_font = std::env::var("SLINT_FONT_PATH")
-            .ok()
-            .filter(|p| !p.is_empty());
-        if let Some(p) = env_font.as_deref() {
-            if let Err(e) = a.renderer.register_font_from_path(Path::new(p)) {
-                tracing::warn!("SLINT_FONT_PATH ({p}): {e}");
+        setter!(with_present_mode, present_mode: PresentMode);
+        setter!(with_display_backend, backend: DisplayBackend);
+        setter!(with_rotation, rotation: RenderingRotation);
+        setter!(with_disp2_config, disp2_config: Disp2Config);
+        setter!(with_disable_legacy_fb0, disp2_config.disable_legacy_fb0_layer: Option<(u32, u32)>);
+        setter!(with_input_config, input_config: InputConfig);
+        setter!(with_input_autodiscovery, input_config.autodiscovery: bool);
+        setter!(with_touch_swap_xy, input_config.swap_xy: bool);
+        setter!(with_input_whitelist, input_config.whitelist: Vec<String>);
+        setter!(with_input_blacklist, input_config.blacklist: Vec<String>);
+        setter!(with_show_cursor, show_cursor: bool);
+        setter!(with_target_fps, target_fps: u32);
+        pub fn with_channel_layer(mut self, ch: u32, lyr: u32, z: u8) -> Self {
+            (
+                self.disp2_config.channel,
+                self.disp2_config.layer_id,
+                self.disp2_config.zorder,
+            ) = (ch, lyr, z);
+            self
+        }
+        pub fn with_design_size(mut self, w: f32, h: f32) -> Self {
+            self.design_size = Some((w, h));
+            self
+        }
+        pub fn with_font_bytes(mut self, d: &'static [u8]) -> Self {
+            self.fonts.push(FontSrc::Mem(d));
+            self
+        }
+        pub fn with_font_path(mut self, p: impl Into<PathBuf>) -> Self {
+            self.fonts.push(FontSrc::File(p.into()));
+            self
+        }
+        pub fn with_telemetry_callback(self, cb: impl FnMut(FrameTelemetry) + 'static) -> Self {
+            *self.tel_cb.borrow_mut() = Some(Box::new(cb));
+            self
+        }
+        pub fn build(self) -> Result<SolionPlatform, Error> {
+            SolionPlatform::make(self, None)
+        }
+        pub fn build_headless(self, w: u32, h: u32) -> Result<SolionPlatform, Error> {
+            SolionPlatform::make(self, Some((w, h)))
+        }
+    }
+
+    pub struct SolionPlatform {
+        b: SolionPlatformBuilder,
+        headless: Option<(u32, u32)>,
+        adapter: RefCell<Option<Rc<SolionWindowAdapter>>>,
+        input: RefCell<Option<InputManager>>,
+        clipboard: RefCell<[Option<String>; 2]>,
+        event_fd: RawFd,
+        quit: Arc<AtomicBool>,
+        rx: Receiver<Box<dyn FnOnce() + Send>>,
+        proxy: SolionProxy,
+    }
+
+    impl SolionPlatform {
+        pub fn new() -> Result<Self, Error> {
+            SolionPlatformBuilder::new().build()
+        }
+        pub fn adapter(&self) -> Option<Rc<SolionWindowAdapter>> {
+            self.adapter.borrow().clone()
+        }
+
+        fn make(b: SolionPlatformBuilder, headless: Option<(u32, u32)>) -> Result<Self, Error> {
+            let event_fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+            if event_fd == -1 {
+                return Err(Error::Io(std::io::Error::last_os_error()));
             }
-        } else if self.b.fonts.is_empty() && self.headless.is_none() {
-            for p in discover_system_fonts() {
-                if let Err(e) = a.renderer.register_font_from_path(&p) {
-                    tracing::warn!("System font ({}): {e}", p.display());
+            let (tx, rx) = channel();
+            let quit = Arc::new(AtomicBool::new(false));
+            let proxy = SolionProxy {
+                waker: SolionWaker::new(quit.clone(), event_fd),
+                tx,
+            };
+            Ok(Self {
+                b,
+                headless,
+                adapter: RefCell::new(None),
+                input: RefCell::new(None),
+                clipboard: RefCell::new([None, None]),
+                event_fd,
+                quit,
+                rx,
+                proxy,
+            })
+        }
+
+        fn step_render(
+            &self,
+            a: &SolionWindowAdapter,
+            inp: &InputManager,
+            cur: bool,
+            clk: &Instant,
+            pacer: &mut FramePacer,
+        ) {
+            if !pacer.should_render(elapsed_ns(clk)) {
+                return;
+            }
+            a.needs_redraw.set(false);
+            let tel = a
+                .render_frame(cur.then(|| inp.pointer_position().into()))
+                .map_err(|e| {
+                    tracing::error!("Render error: {e}");
+                    a.needs_redraw.set(true);
+                    e
+                })
+                .ok();
+            pacer.on_rendered(
+                elapsed_ns(clk),
+                a.needs_redraw.get() || a.window.has_active_animations(),
+            );
+            if let Some(t) = tel {
+                if let Some(n) = self.b.log_every
+                    && t.frame_index.is_multiple_of(n)
+                {
+                    tracing::info!(
+                        "f={} {:?} ok={} r={:.2}ms p={:.2}ms d={}B",
+                        t.frame_index,
+                        t.mode,
+                        t.presented,
+                        t.render_ms(),
+                        t.present_ms(),
+                        t.dirty_bytes
+                    );
+                }
+                if let Some(cb) = self.b.tel_cb.borrow_mut().as_mut() {
+                    cb(t);
                 }
             }
         }
-        a.window.dispatch_event(WindowEvent::Resized {
-            size: LogicalSize::new(dw, dh),
-        });
-        a.window.dispatch_event(WindowEvent::ScaleFactorChanged {
-            scale_factor: scale,
-        });
-        *self.adapter.borrow_mut() = Some(a.clone());
-        Ok(a)
     }
 
-    fn run_event_loop(&self) -> Result<(), PlatformError> {
-        let a = self
-            .adapter
-            .borrow()
-            .clone()
-            .ok_or_else(|| PlatformError::Other("no adapter".into()))?;
-        let mut inp_g = self.input.borrow_mut();
-        let inp = inp_g
-            .as_mut()
-            .ok_or_else(|| PlatformError::Other("no input".into()))?;
-        let (clk, mut pacer, mut cur_pos) = (
-            Instant::now(),
-            FramePacer::with_fps(self.b.target_fps),
-            None,
-        );
-        let (mut fds, mut evs) = (Vec::with_capacity(8), Vec::with_capacity(32));
-        while !self.quit.load(Ordering::Relaxed) {
-            while let Ok(f) = self.rx.try_recv() {
-                f();
+    impl Drop for SolionPlatform {
+        fn drop(&mut self) {
+            if self.event_fd != -1 {
+                unsafe { libc::close(self.event_fd) };
             }
-            i_slint_core::platform::update_timers_and_animations();
-            inp.poll_into(&mut evs);
-            for ev in evs.drain(..) {
-                a.window.dispatch_event(ev);
+        }
+    }
+
+    impl Platform for SolionPlatform {
+        fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
+            let surface: Box<dyn DisplaySurface> = match self.headless {
+                Some((w, h)) => Box::new(
+                    HeadlessDisplay::new(w, h).map_err(|e| PlatformError::Other(e.to_string()))?,
+                ),
+                None => open_display(self.b.backend, &self.b.disp2_config)
+                    .map_err(|e| PlatformError::Other(format!("display open failed: {e}")))?,
+            };
+            let (pw, ph) = (surface.width(), surface.height());
+            let (w, h) = if matches!(
+                self.b.rotation,
+                RenderingRotation::Rotate90 | RenderingRotation::Rotate270
+            ) {
+                (ph, pw)
+            } else {
+                (pw, ph)
+            };
+            let env_sz = || {
+                Some((
+                    std::env::var("SLINT_DESIGN_WIDTH").ok()?.parse().ok()?,
+                    std::env::var("SLINT_DESIGN_HEIGHT").ok()?.parse().ok()?,
+                ))
+            };
+            let (dw, dh) = self
+                .b
+                .design_size
+                .or_else(env_sz)
+                .unwrap_or((w as f32, h as f32));
+            let (dw, dh) = if dw.is_finite() && dh.is_finite() && dw > 0.0 && dh > 0.0 {
+                (dw, dh)
+            } else {
+                (w as f32, h as f32)
+            };
+            let scale =
+                if (dw - w as f32).abs() > f32::EPSILON || (dh - h as f32).abs() > f32::EPSILON {
+                    (w as f32 / dw).min(h as f32 / dh).max(0.01)
+                } else {
+                    1.0
+                };
+            let mut inp_cfg = self.b.input_config.clone();
+            inp_cfg.rotation_deg = Rotation::from(self.b.rotation).degrees();
+            let mgr = if self.headless.is_some() {
+                InputManager::empty(pw, ph, scale)
+            } else {
+                InputManager::new(pw, ph, scale, inp_cfg)
+            };
+            *self.input.borrow_mut() = Some(mgr);
+            let a = SolionWindowAdapter::new(surface, self.b.present_mode)
+                .map_err(PlatformError::from)?;
+            a.renderer.set_rendering_rotation(self.b.rotation);
+            for f in &self.b.fonts {
+                let r = match f {
+                    FontSrc::Mem(d) => a.renderer.register_font_from_memory(d),
+                    FontSrc::File(p) => a.renderer.register_font_from_path(p),
+                };
+                if let Err(e) = r {
+                    tracing::warn!("Font register failed: {e}");
+                }
             }
-            let next_cur =
-                (self.b.show_cursor && inp.has_pointer_device()).then(|| inp.pointer_position());
-            if next_cur != cur_pos {
-                cur_pos = next_cur;
-                a.needs_redraw.set(true);
+            let env_font = std::env::var("SLINT_FONT_PATH")
+                .ok()
+                .filter(|p| !p.is_empty());
+            if let Some(p) = env_font.as_deref() {
+                if let Err(e) = a.renderer.register_font_from_path(Path::new(p)) {
+                    tracing::warn!("SLINT_FONT_PATH ({p}): {e}");
+                }
+            } else if self.b.fonts.is_empty() && self.headless.is_none() {
+                for p in discover_system_fonts() {
+                    if let Err(e) = a.renderer.register_font_from_path(&p) {
+                        tracing::warn!("System font ({}): {e}", p.display());
+                    }
+                }
             }
-            pacer.mark_pending(a.needs_redraw.get() || a.window.has_active_animations());
-            self.step_render(&a, inp, cur_pos.is_some(), &clk, &mut pacer);
-            if self.quit.load(Ordering::Relaxed) {
+            a.window.dispatch_event(WindowEvent::Resized {
+                size: LogicalSize::new(dw, dh),
+            });
+            a.window.dispatch_event(WindowEvent::ScaleFactorChanged {
+                scale_factor: scale,
+            });
+            *self.adapter.borrow_mut() = Some(a.clone());
+            Ok(a)
+        }
+
+        fn run_event_loop(&self) -> Result<(), PlatformError> {
+            let a = self
+                .adapter
+                .borrow()
+                .clone()
+                .ok_or_else(|| PlatformError::Other("no adapter".into()))?;
+            let mut inp_g = self.input.borrow_mut();
+            let inp = inp_g
+                .as_mut()
+                .ok_or_else(|| PlatformError::Other("no input".into()))?;
+            let (clk, mut pacer, mut cur_pos) = (
+                Instant::now(),
+                FramePacer::with_fps(self.b.target_fps),
+                None,
+            );
+            let (mut fds, mut evs) = (Vec::with_capacity(8), Vec::with_capacity(32));
+            while !self.quit.load(Ordering::Relaxed) {
+                while let Ok(f) = self.rx.try_recv() {
+                    f();
+                }
+                i_slint_core::platform::update_timers_and_animations();
+                inp.poll_into(&mut evs);
+                for ev in evs.drain(..) {
+                    a.window.dispatch_event(ev);
+                }
+                let next_cur = (self.b.show_cursor && inp.has_pointer_device())
+                    .then(|| inp.pointer_position());
+                if next_cur != cur_pos {
+                    cur_pos = next_cur;
+                    a.needs_redraw.set(true);
+                }
+                pacer.mark_pending(a.needs_redraw.get() || a.window.has_active_animations());
+                self.step_render(&a, inp, cur_pos.is_some(), &clk, &mut pacer);
+                if self.quit.load(Ordering::Relaxed) {
+                    break;
+                }
+                let now = elapsed_ns(&clk);
+                let t_ns = i_slint_core::platform::duration_until_next_timer_update()
+                    .map(|d| now.saturating_add(d.as_nanos().min(u64::MAX as u128) as u64));
+                inp.fill_poll_fds(&mut fds, self.event_fd);
+                let rc = wait_fds(&mut fds, pacer.poll_timeout_ns(now, t_ns));
+                if rc > 0 {
+                    inp.handle_poll_revents(&fds);
+                    if fds.last().is_some_and(|p| p.revents & libc::POLLIN != 0) {
+                        let mut v = 0u64;
+                        while unsafe { libc::read(self.event_fd, (&mut v as *mut u64).cast(), 8) }
+                            < 0
+                            && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR)
+                        {
+                        }
+                    }
+                }
+            }
+            self.quit.store(false, Ordering::Relaxed);
+            Ok(())
+        }
+
+        fn new_event_loop_proxy(&self) -> Option<Box<dyn EventLoopProxy>> {
+            Some(Box::new(self.proxy.clone()))
+        }
+
+        fn set_clipboard_text(&self, text: &str, clipboard: Clipboard) {
+            let idx = usize::from(clipboard == Clipboard::SelectionClipboard);
+            self.clipboard.borrow_mut()[idx] = Some(text.to_string());
+        }
+
+        fn clipboard_text(&self, clipboard: Clipboard) -> Option<String> {
+            let idx = usize::from(clipboard == Clipboard::SelectionClipboard);
+            self.clipboard.borrow()[idx].clone()
+        }
+    }
+
+    fn discover_system_fonts() -> Vec<PathBuf> {
+        let mut found = Vec::new();
+        let mut stack: Vec<(PathBuf, u8)> = [
+            "/usr/share/fonts",
+            "/usr/local/share/fonts",
+            "/oem",
+            "/userdata",
+        ]
+        .into_iter()
+        .map(|p| (PathBuf::from(p), 0))
+        .collect();
+        while let Some((dir, depth)) = stack.pop() {
+            if depth > 3 || found.len() >= 2 {
                 break;
             }
-            let now = elapsed_ns(&clk);
-            let t_ns = i_slint_core::platform::duration_until_next_timer_update()
-                .map(|d| now.saturating_add(d.as_nanos().min(u64::MAX as u128) as u64));
-            inp.fill_poll_fds(&mut fds, self.event_fd);
-            let rc = wait_fds(&mut fds, pacer.poll_timeout_ns(now, t_ns));
-            if rc > 0 {
-                inp.handle_poll_revents(&fds);
-                if fds.last().is_some_and(|p| p.revents & libc::POLLIN != 0) {
-                    let mut v = 0u64;
-                    while unsafe { libc::read(self.event_fd, (&mut v as *mut u64).cast(), 8) } < 0
-                        && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR)
-                    {
+            let Ok(rd) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in rd.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push((path, depth + 1));
+                } else if path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                    matches!(e.to_ascii_lowercase().as_str(), "ttf" | "ttc" | "otf")
+                }) {
+                    found.push(path);
+                    if found.len() >= 2 {
+                        break;
                     }
                 }
             }
         }
-        self.quit.store(false, Ordering::Relaxed);
-        Ok(())
-    }
-
-    fn new_event_loop_proxy(&self) -> Option<Box<dyn EventLoopProxy>> {
-        Some(Box::new(self.proxy.clone()))
-    }
-
-    fn set_clipboard_text(&self, text: &str, clipboard: Clipboard) {
-        let idx = usize::from(clipboard == Clipboard::SelectionClipboard);
-        self.clipboard.borrow_mut()[idx] = Some(text.to_string());
-    }
-
-    fn clipboard_text(&self, clipboard: Clipboard) -> Option<String> {
-        let idx = usize::from(clipboard == Clipboard::SelectionClipboard);
-        self.clipboard.borrow()[idx].clone()
+        found
     }
 }
 
-fn discover_system_fonts() -> Vec<PathBuf> {
-    let mut found = Vec::new();
-    let mut stack: Vec<(PathBuf, u8)> = [
-        "/usr/share/fonts",
-        "/usr/local/share/fonts",
-        "/oem",
-        "/userdata",
-    ]
-    .into_iter()
-    .map(|p| (PathBuf::from(p), 0))
-    .collect();
-    while let Some((dir, depth)) = stack.pop() {
-        if depth > 3 || found.len() >= 2 {
-            break;
-        }
-        let Ok(rd) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in rd.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                stack.push((path, depth + 1));
-            } else if path
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "ttf" | "ttc" | "otf"))
-            {
-                found.push(path);
-                if found.len() >= 2 {
-                    break;
-                }
-            }
-        }
-    }
-    found
-}
+#[cfg(feature = "slint")]
+pub use slint_platform::{SolionPlatform, SolionPlatformBuilder};

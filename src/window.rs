@@ -1,19 +1,12 @@
-//! Window adapter binding Slint's `SoftwareRenderer` to `SolionPixelBuffer` & seqlock telemetry.
+//! Framework-agnostic double-buffered [`FrameComposer`], seqlock telemetry, and optional Slint adapter.
 
-use std::cell::{Cell, RefCell};
-use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-use i_slint_core::api::{PhysicalPosition, PhysicalSize, Window};
-use i_slint_core::platform::WindowAdapter;
-use i_slint_core::renderer::{Renderer, RendererSealed};
-use i_slint_renderer_software::{PhysicalRegion, RepaintBufferType, SoftwareRenderer};
-
-use crate::damage::{self, DamageRegion, Rect, SavedCursorPatch};
+use crate::damage::{self, DamageRegion, Point, Rect, SavedCursorPatch};
 use crate::disp2::DisplaySurface;
 use crate::error::Error;
-use crate::pixel::{PixelArgb8888, SolionPixelBuffer};
+use crate::pixel::{Canvas2d, PixelArgb8888};
 
 static TEL_SEQ: AtomicU64 = AtomicU64::new(0);
 static TEL: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
@@ -27,7 +20,8 @@ pub enum PresentMode {
 
 impl PresentMode {
     pub fn from_env() -> Self {
-        let s = std::env::var("SLINT_DISP2_PRESENT_MODE")
+        let s = std::env::var("SOLION_PRESENT_MODE")
+            .or_else(|_| std::env::var("SLINT_DISP2_PRESENT_MODE"))
             .unwrap_or_default()
             .to_ascii_lowercase();
         if matches!(s.as_str(), "shadow" | "shadow_dirty") {
@@ -83,18 +77,6 @@ fn elapsed_us(t: Instant) -> u64 {
     t.elapsed().as_micros().min(u64::MAX as u128) as u64
 }
 
-fn collect_dirty(dirty: &PhysicalRegion, w: u32, h: u32) -> (DamageRegion, usize, usize) {
-    let (mut reg, mut cnt, mut px) = (DamageRegion::EMPTY, 0usize, 0usize);
-    for (p, s) in dirty.iter() {
-        if let Some(r) = Rect::clip_to_canvas(p.x, p.y, s.width, s.height, w, h) {
-            reg.add(r);
-            cnt += 1;
-            px = px.saturating_add(r.width as usize * r.height as usize);
-        }
-    }
-    (reg, cnt, px * 4)
-}
-
 pub fn last_telemetry() -> Option<FrameTelemetry> {
     for _ in 0..8 {
         let s = TEL_SEQ.load(Ordering::Acquire);
@@ -143,148 +125,287 @@ pub(crate) fn record_telemetry(t: FrameTelemetry) {
     TEL_SEQ.store(s.wrapping_add(1), Ordering::Release);
 }
 
-pub struct SolionWindowAdapter {
-    pub window: Rc<Window>,
-    pub renderer: SoftwareRenderer,
-    pub surface: RefCell<Box<dyn DisplaySurface>>,
-    pub present_mode: PresentMode,
-    pub needs_redraw: Cell<bool>,
-    render_buf: RefCell<Vec<PixelArgb8888>>,
-    page_damage: Cell<[DamageRegion; 2]>,
-    page_cursor: Cell<[Option<Rect>; 2]>,
-    direct_unsynced: Cell<DamageRegion>,
-    cursor_patches: RefCell<[Option<SavedCursorPatch>; 2]>,
-    last_cursor: Cell<Option<PhysicalPosition>>,
-    last_at: Cell<Option<Instant>>,
-    init: Cell<bool>,
-    frames: Cell<u64>,
+fn validate_external_frame(
+    bytes_len: usize,
+    byte_stride: usize,
+    width: u32,
+    height: u32,
+    dst_w: u32,
+    dst_h: u32,
+    damage: Option<&[Rect]>,
+) -> Result<DamageRegion, Error> {
+    if width == 0 || height == 0 {
+        return Err(Error::Other("frame dimensions must be non-zero".into()));
+    }
+    let min_stride = (width as usize)
+        .checked_mul(4)
+        .ok_or_else(|| Error::Other("frame stride overflow".into()))?;
+    if byte_stride < min_stride {
+        return Err(Error::Other("byte_stride smaller than width * 4".into()));
+    }
+    let needed = (height as usize - 1)
+        .checked_mul(byte_stride)
+        .and_then(|v| v.checked_add(min_stride))
+        .ok_or_else(|| Error::Other("frame buffer length overflow".into()))?;
+    if bytes_len < needed {
+        return Err(Error::Other("frame buffer too small".into()));
+    }
+    let (cw, ch) = (width.min(dst_w), height.min(dst_h));
+    let mut reg = DamageRegion::EMPTY;
+    match damage {
+        None | Some([]) => return Ok(DamageRegion::full(cw, ch)),
+        Some(rects) => {
+            for r in rects {
+                if let Some(clipped) =
+                    Rect::clip_to_canvas(r.x as i32, r.y as i32, r.width, r.height, cw, ch)
+                {
+                    reg.add(clipped);
+                }
+            }
+        }
+    }
+    Ok(reg)
 }
 
-impl SolionWindowAdapter {
-    pub fn new(
-        surface: Box<dyn DisplaySurface>,
-        present_mode: PresentMode,
-    ) -> Result<Rc<Self>, Error> {
+/// Framework-agnostic double-buffered compositor supporting zero-copy `DirectDmaBuf` delta sync
+/// and `ShadowDirty` prefix/suffix trimmed uploads for Rust, Mygo, Slint, and C/C++ UIs.
+pub struct FrameComposer {
+    surface: Box<dyn DisplaySurface>,
+    present_mode: PresentMode,
+    render_buf: Vec<PixelArgb8888>,
+    page_damage: [DamageRegion; 2],
+    page_cursor: [Option<Rect>; 2],
+    direct_unsynced: DamageRegion,
+    cursor_patches: [Option<SavedCursorPatch>; 2],
+    last_cursor: Option<Point>,
+    last_at: Option<Instant>,
+    init: bool,
+    frames: u64,
+}
+
+impl FrameComposer {
+    pub fn new(surface: Box<dyn DisplaySurface>, present_mode: PresentMode) -> Self {
         let (w, h) = (surface.width(), surface.height());
-        let a = Rc::<Self>::new_cyclic(|wk| Self {
-            window: Rc::new(Window::new(wk.clone())),
-            renderer: SoftwareRenderer::new_with_repaint_buffer_type(
-                RepaintBufferType::ReusedBuffer,
-            ),
-            surface: RefCell::new(surface),
+        Self {
+            surface,
             present_mode,
-            needs_redraw: Cell::new(true),
-            render_buf: RefCell::new(Vec::new()),
-            page_damage: Cell::new([DamageRegion::full(w, h); 2]),
-            page_cursor: Cell::new([None; 2]),
-            direct_unsynced: Cell::new(DamageRegion::EMPTY),
-            cursor_patches: RefCell::new([None, None]),
-            last_cursor: Cell::new(None),
-            last_at: Cell::new(None),
-            init: Cell::new(false),
-            frames: Cell::new(0),
-        });
-        a.renderer
-            .set_window_adapter(&(a.clone() as Rc<dyn WindowAdapter>));
-        Ok(a)
+            render_buf: Vec::new(),
+            page_damage: [DamageRegion::full(w, h); 2],
+            page_cursor: [None; 2],
+            direct_unsynced: DamageRegion::EMPTY,
+            cursor_patches: [None, None],
+            last_cursor: None,
+            last_at: None,
+            init: false,
+            frames: 0,
+        }
     }
 
-    pub fn render_frame(&self, cur: Option<PhysicalPosition>) -> Result<FrameTelemetry, Error> {
+    pub fn width(&self) -> u32 {
+        self.surface.width()
+    }
+    pub fn height(&self) -> u32 {
+        self.surface.height()
+    }
+    pub fn stride_pixels(&self) -> usize {
+        self.surface.stride_pixels()
+    }
+    pub fn backend_name(&self) -> &'static str {
+        self.surface.backend_name()
+    }
+    pub fn present_mode(&self) -> PresentMode {
+        self.present_mode
+    }
+    pub fn front_pixels(&self) -> Option<Vec<u32>> {
+        self.surface.front_pixels()
+    }
+    pub fn flip_count(&self) -> u64 {
+        self.surface.flip_count()
+    }
+    pub fn surface(&self) -> &dyn DisplaySurface {
+        self.surface.as_ref()
+    }
+    pub fn surface_mut(&mut self) -> &mut dyn DisplaySurface {
+        self.surface.as_mut()
+    }
+
+    fn next_interval(&mut self) -> u64 {
         let now = Instant::now();
-        let iv = self.last_at.replace(Some(now)).map_or(0, |p| {
+        self.last_at.replace(now).map_or(0, |p| {
             now.duration_since(p).as_micros().min(u64::MAX as u128) as u64
-        });
+        })
+    }
+
+    fn next_frame(&mut self) -> u64 {
+        self.frames = self.frames.saturating_add(1);
+        self.frames
+    }
+
+    /// Renders a frame via a user callback returning `(damage_region, reported_dirty_count, reported_bytes)`.
+    pub fn render_with<F>(&mut self, cur: Option<Point>, draw: F) -> Result<FrameTelemetry, Error>
+    where
+        F: FnOnce(&mut [PixelArgb8888], usize, u32, u32) -> (DamageRegion, usize, usize),
+    {
+        let iv = self.next_interval();
         let mut t = match self.present_mode {
-            PresentMode::ShadowDirty => self.render_shadow(cur)?,
-            PresentMode::DirectDmaBuf => self.render_direct(cur)?,
+            PresentMode::ShadowDirty => self.render_shadow_with(cur, draw)?,
+            PresentMode::DirectDmaBuf => self.render_direct_with(cur, draw)?,
         };
         t.frame_interval_us = iv;
         record_telemetry(t);
         Ok(t)
     }
 
-    fn next_frame(&self) -> u64 {
-        let n = self.frames.get().saturating_add(1);
-        self.frames.set(n);
-        n
+    /// Renders a frame using the built-in SWAR/AVX2 [`Canvas2d`] immediate 2D rasterizer.
+    pub fn render_canvas<F>(&mut self, cur: Option<Point>, draw: F) -> Result<FrameTelemetry, Error>
+    where
+        F: FnOnce(&mut Canvas2d<'_>) -> DamageRegion,
+    {
+        self.render_with(cur, |pixels, stride, w, h| {
+            let mut cv = Canvas2d::new(pixels, stride, w as i32, h as i32);
+            let reg = draw(&mut cv);
+            let cnt = reg.rect_count();
+            let bytes = reg
+                .as_slice()
+                .iter()
+                .fold(0usize, |acc, r| acc.saturating_add(r.area() as usize * 4));
+            (reg, cnt, bytes)
+        })
     }
 
-    fn render_shadow(&self, cur: Option<PhysicalPosition>) -> Result<FrameTelemetry, Error> {
-        let mut s = self.surface.borrow_mut();
-        let (w, h, stride) = (s.width(), s.height(), s.stride_pixels());
+    /// Diff-presents an external RGBA (`[R, G, B, A]`, Mygo `*image.RGBA`) buffer.
+    pub fn present_rgba(
+        &mut self,
+        rgba: &[u8],
+        byte_stride: usize,
+        width: u32,
+        height: u32,
+        damage: Option<&[Rect]>,
+        cur: Option<Point>,
+    ) -> Result<FrameTelemetry, Error> {
+        self.present_packed(rgba, byte_stride, width, height, damage, cur, true)
+    }
+
+    /// Diff-presents an external premultiplied BGRA (`[B, G, R, A]`, Mygo `DamageSurface`) buffer.
+    pub fn present_bgra(
+        &mut self,
+        bgra: &[u8],
+        byte_stride: usize,
+        width: u32,
+        height: u32,
+        damage: Option<&[Rect]>,
+        cur: Option<Point>,
+    ) -> Result<FrameTelemetry, Error> {
+        self.present_packed(bgra, byte_stride, width, height, damage, cur, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn present_packed(
+        &mut self,
+        src: &[u8],
+        byte_stride: usize,
+        width: u32,
+        height: u32,
+        damage: Option<&[Rect]>,
+        cur: Option<Point>,
+        is_rgba: bool,
+    ) -> Result<FrameTelemetry, Error> {
+        let (w, h) = (self.surface.width(), self.surface.height());
+        let is_init = self.init;
+        let req = validate_external_frame(src.len(), byte_stride, width, height, w, h, damage)?;
+        self.render_with(cur, |dst, stride, dw, dh| {
+            let region = if !is_init {
+                DamageRegion::full(width.min(dw), height.min(dh))
+            } else {
+                req
+            };
+            let (actual, bytes) = if is_rgba {
+                region.diff_copy_rgba_bytes(src, byte_stride, dst, stride)
+            } else {
+                region.diff_copy_bgra_bytes(src, byte_stride, dst, stride)
+            };
+            let cnt = actual.rect_count();
+            (actual, cnt, bytes)
+        })
+    }
+
+    fn render_shadow_with<F>(
+        &mut self,
+        cur: Option<Point>,
+        draw: F,
+    ) -> Result<FrameTelemetry, Error>
+    where
+        F: FnOnce(&mut [PixelArgb8888], usize, u32, u32) -> (DamageRegion, usize, usize),
+    {
+        let (w, h, stride) = (
+            self.surface.width(),
+            self.surface.height(),
+            self.surface.stride_pixels(),
+        );
         let px = (w as usize)
             .checked_mul(h as usize)
             .ok_or_else(|| Error::Other("size overflow".into()))?;
-        let full = !self.init.get() || self.render_buf.borrow().len() != px;
+        let full = !self.init || self.render_buf.len() != px;
         let t_r = Instant::now();
-        let scene = {
-            let mut rb = self.render_buf.borrow_mut();
-            if rb.len() != px {
-                let need = px.saturating_sub(rb.len());
-                rb.try_reserve_exact(need)
-                    .map_err(|_| Error::Other("OOM".into()))?;
-                rb.resize(px, PixelArgb8888::default());
-            }
-            let mut tgt = SolionPixelBuffer {
-                pixels: &mut rb,
-                stride: w as usize,
-                width: w as i32,
-                height: h as i32,
-            };
-            let dirty = self.renderer.render_into_buffer(&mut tgt);
-            if full {
-                DamageRegion::full(w, h)
-            } else {
-                collect_dirty(&dirty, w, h).0
-            }
+        if self.render_buf.len() != px {
+            let need = px.saturating_sub(self.render_buf.len());
+            self.render_buf
+                .try_reserve_exact(need)
+                .map_err(|_| Error::Other("OOM".into()))?;
+            self.render_buf.resize(px, PixelArgb8888::default());
+        }
+        let (dirty_reg, _, _) = draw(&mut self.render_buf, w as usize, w, h);
+        let scene = if full {
+            DamageRegion::full(w, h)
+        } else {
+            dirty_reg
         };
         let r_us = elapsed_us(t_r);
-        let (mut dmgs, mut curs) = (self.page_damage.get(), self.page_cursor.get());
         if full {
-            (dmgs, curs) = ([DamageRegion::full(w, h); 2], [None; 2]);
+            self.page_damage = [DamageRegion::full(w, h); 2];
+            self.page_cursor = [None; 2];
         } else {
-            dmgs.iter_mut()
-                .for_each(|p| scene.as_slice().iter().for_each(|&r| p.add(r)));
+            for p in &mut self.page_damage {
+                for &r in scene.as_slice() {
+                    p.add(r);
+                }
+            }
         }
-        let (pg, crect) = (s.back_index() & 1, damage::cursor_rect(cur, w, h));
-        let cur_chg = curs[pg] != crect || self.last_cursor.get() != cur;
+        let (pg, crect) = (
+            self.surface.back_index() & 1,
+            damage::cursor_rect(cur, w, h),
+        );
+        let cur_chg = self.page_cursor[pg] != crect || self.last_cursor != cur;
         let fi = self.next_frame();
         if !full && scene.is_empty() && !cur_chg {
-            self.init.set(true);
+            self.init = true;
             return Ok(FrameTelemetry::skip(fi, PresentMode::ShadowDirty, r_us));
         }
         if cur_chg {
-            if let Some(o) = curs[pg] {
-                dmgs[pg].add(o);
+            if let Some(o) = self.page_cursor[pg] {
+                self.page_damage[pg].add(o);
             }
             if let Some(n) = crect {
-                dmgs[pg].add(n);
+                self.page_damage[pg].add(n);
             }
-            curs[pg] = crect;
+            self.page_cursor[pg] = crect;
         }
         let t_p = Instant::now();
-        let bytes = {
-            let rb = self.render_buf.borrow();
-            let back = s.begin_back_write()?;
-            let b = dmgs[pg].diff_copy_to_surface(&rb, w, back, stride);
-            if !full && !cur_chg && b == 0 {
-                dmgs[pg].clear();
-                self.page_damage.set(dmgs);
-                s.abort_back_write();
-                return Ok(FrameTelemetry::skip(fi, PresentMode::ShadowDirty, r_us));
-            }
-            if let Some(pos) = cur {
-                let _ = damage::save_patch_and_draw(back, stride, w, h, pos);
-            }
-            b
-        };
-        s.end_back_write_and_flip()?;
-        let dr = dmgs[pg].rect_count();
-        dmgs[pg].clear();
-        self.page_damage.set(dmgs);
-        self.page_cursor.set(curs);
-        self.last_cursor.set(cur);
-        self.init.set(true);
+        let back = self.surface.begin_back_write()?;
+        let bytes = self.page_damage[pg].diff_copy_to_surface(&self.render_buf, w, back, stride);
+        if !full && !cur_chg && bytes == 0 {
+            self.page_damage[pg].clear();
+            self.surface.abort_back_write();
+            return Ok(FrameTelemetry::skip(fi, PresentMode::ShadowDirty, r_us));
+        }
+        if let Some(pos) = cur {
+            let _ = damage::save_patch_and_draw(back, stride, w, h, pos);
+        }
+        self.surface.end_back_write_and_flip()?;
+        let dr = self.page_damage[pg].rect_count();
+        self.page_damage[pg].clear();
+        self.last_cursor = cur;
+        self.init = true;
         Ok(FrameTelemetry::done(
             fi,
             PresentMode::ShadowDirty,
@@ -295,71 +416,68 @@ impl SolionWindowAdapter {
         ))
     }
 
-    fn render_direct(&self, cur: Option<PhysicalPosition>) -> Result<FrameTelemetry, Error> {
-        let mut s = self.surface.borrow_mut();
-        let (w, h, stride) = (s.width(), s.height(), s.stride_pixels());
-        let (full, pg, fi) = (!self.init.get(), s.back_index() & 1, self.next_frame());
+    fn render_direct_with<F>(
+        &mut self,
+        cur: Option<Point>,
+        draw: F,
+    ) -> Result<FrameTelemetry, Error>
+    where
+        F: FnOnce(&mut [PixelArgb8888], usize, u32, u32) -> (DamageRegion, usize, usize),
+    {
+        let (w, h, stride) = (
+            self.surface.width(),
+            self.surface.height(),
+            self.surface.stride_pixels(),
+        );
+        let (full, pg, fi) = (!self.init, self.surface.back_index() & 1, self.next_frame());
         let t_r = Instant::now();
-        let (scene, dr, db, had) = {
-            let mut old_patch = self.cursor_patches.borrow_mut()[pg].take();
-            let had = old_patch.is_some();
-            if full {
-                *self.cursor_patches.borrow_mut() = [None, None];
-                old_patch = None;
+        let mut old_patch = self.cursor_patches[pg].take();
+        let had = old_patch.is_some();
+        if full {
+            self.cursor_patches = [None, None];
+            old_patch = None;
+        }
+        let unsynced = if full {
+            DamageRegion::EMPTY
+        } else {
+            self.direct_unsynced
+        };
+        if !unsynced.is_empty() {
+            self.surface.begin_back_write()?;
+            let front_p = self.cursor_patches[pg ^ 1].clone();
+            if let Err(e) = self.surface.sync_from_front(&unsynced, front_p.as_ref()) {
+                self.surface.abort_back_write();
+                return Err(e.into());
             }
-            let unsynced = if full {
-                DamageRegion::EMPTY
-            } else {
-                self.direct_unsynced.get()
-            };
-            if !unsynced.is_empty() {
-                s.begin_back_write()?;
-                let front_p = self.cursor_patches.borrow()[pg ^ 1].clone();
-                if let Err(e) = s.sync_from_front(&unsynced, front_p.as_ref()) {
-                    s.abort_back_write();
-                    return Err(e.into());
-                }
-                self.direct_unsynced.set(DamageRegion::EMPTY);
-            }
-            let back = s.begin_back_write()?;
+            self.direct_unsynced = DamageRegion::EMPTY;
+        }
+        let (scene, dr, db) = {
+            let back = self.surface.begin_back_write()?;
             if let Some(ref p) = old_patch {
                 damage::restore_patch(back, stride, p);
             }
-            let mut tgt = SolionPixelBuffer {
-                pixels: back,
-                stride,
-                width: w as i32,
-                height: h as i32,
-            };
-            let dirty = self.renderer.render_into_buffer(&mut tgt);
+            let (reg, c, b) = draw(back, stride, w, h);
             if full {
-                (
-                    DamageRegion::full(w, h),
-                    1,
-                    (w as usize) * (h as usize) * 4,
-                    had,
-                )
+                (DamageRegion::full(w, h), 1, (w as usize) * (h as usize) * 4)
             } else {
-                let (reg, c, b) = collect_dirty(&dirty, w, h);
-                (reg, c, b, had)
+                (reg, c, b)
             }
         };
         let r_us = elapsed_us(t_r);
-        let cur_chg = self.last_cursor.get() != cur || (had && cur.is_none());
+        let cur_chg = self.last_cursor != cur || (had && cur.is_none());
         if !full && dr == 0 && !cur_chg {
-            s.abort_back_write();
+            self.surface.abort_back_write();
             return Ok(FrameTelemetry::skip(fi, PresentMode::DirectDmaBuf, r_us));
         }
         let t_p = Instant::now();
         if let Some(pos) = cur {
-            let back = s.begin_back_write()?;
-            self.cursor_patches.borrow_mut()[pg] =
-                damage::save_patch_and_draw(back, stride, w, h, pos);
+            let back = self.surface.begin_back_write()?;
+            self.cursor_patches[pg] = damage::save_patch_and_draw(back, stride, w, h, pos);
         }
-        s.end_back_write_and_flip()?;
-        self.direct_unsynced.set(scene);
-        self.last_cursor.set(cur);
-        self.init.set(true);
+        self.surface.end_back_write_and_flip()?;
+        self.direct_unsynced = scene;
+        self.last_cursor = cur;
+        self.init = true;
         Ok(FrameTelemetry::done(
             fi,
             PresentMode::DirectDmaBuf,
@@ -369,27 +487,100 @@ impl SolionWindowAdapter {
             db,
         ))
     }
+}
 
-    pub fn front_pixels(&self) -> Option<Vec<u32>> {
-        self.surface.borrow().front_pixels()
+#[cfg(feature = "slint")]
+mod slint_adapter {
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+
+    use i_slint_core::api::{PhysicalPosition, PhysicalSize, Window};
+    use i_slint_core::platform::WindowAdapter;
+    use i_slint_core::renderer::{Renderer, RendererSealed};
+    use i_slint_renderer_software::{PhysicalRegion, RepaintBufferType, SoftwareRenderer};
+
+    use super::*;
+    use crate::pixel::SolionPixelBuffer;
+
+    fn collect_dirty(dirty: &PhysicalRegion, w: u32, h: u32) -> (DamageRegion, usize, usize) {
+        let (mut reg, mut cnt, mut px) = (DamageRegion::EMPTY, 0usize, 0usize);
+        for (p, s) in dirty.iter() {
+            if let Some(r) = Rect::clip_to_canvas(p.x, p.y, s.width, s.height, w, h) {
+                reg.add(r);
+                cnt += 1;
+                px = px.saturating_add(r.width as usize * r.height as usize);
+            }
+        }
+        (reg, cnt, px * 4)
     }
-    pub fn flip_count(&self) -> u64 {
-        self.surface.borrow().flip_count()
+
+    pub struct SolionWindowAdapter {
+        pub window: Rc<Window>,
+        pub renderer: SoftwareRenderer,
+        pub composer: RefCell<FrameComposer>,
+        pub present_mode: PresentMode,
+        pub needs_redraw: Cell<bool>,
+    }
+
+    impl SolionWindowAdapter {
+        pub fn new(
+            surface: Box<dyn DisplaySurface>,
+            present_mode: PresentMode,
+        ) -> Result<Rc<Self>, Error> {
+            let a = Rc::<Self>::new_cyclic(|wk| Self {
+                window: Rc::new(Window::new(wk.clone())),
+                renderer: SoftwareRenderer::new_with_repaint_buffer_type(
+                    RepaintBufferType::ReusedBuffer,
+                ),
+                composer: RefCell::new(FrameComposer::new(surface, present_mode)),
+                present_mode,
+                needs_redraw: Cell::new(true),
+            });
+            a.renderer
+                .set_window_adapter(&(a.clone() as Rc<dyn WindowAdapter>));
+            Ok(a)
+        }
+
+        pub fn render_frame(&self, cur: Option<PhysicalPosition>) -> Result<FrameTelemetry, Error> {
+            let renderer = &self.renderer;
+            self.composer
+                .borrow_mut()
+                .render_with(cur.map(Point::from), |pixels, stride, w, h| {
+                    let mut tgt = SolionPixelBuffer {
+                        pixels,
+                        stride,
+                        width: w as i32,
+                        height: h as i32,
+                    };
+                    let dirty = renderer.render_into_buffer(&mut tgt);
+                    collect_dirty(&dirty, w, h)
+                })
+        }
+
+        pub fn front_pixels(&self) -> Option<Vec<u32>> {
+            self.composer.borrow().front_pixels()
+        }
+        pub fn flip_count(&self) -> u64 {
+            self.composer.borrow().flip_count()
+        }
+    }
+
+    impl WindowAdapter for SolionWindowAdapter {
+        fn window(&self) -> &Window {
+            &self.window
+        }
+        fn renderer(&self) -> &dyn Renderer {
+            &self.renderer
+        }
+        fn request_redraw(&self) {
+            self.needs_redraw.set(true);
+        }
+        fn size(&self) -> PhysicalSize {
+            let c = self.composer.borrow();
+            PhysicalSize::new(c.width(), c.height())
+        }
     }
 }
 
-impl WindowAdapter for SolionWindowAdapter {
-    fn window(&self) -> &Window {
-        &self.window
-    }
-    fn renderer(&self) -> &dyn Renderer {
-        &self.renderer
-    }
-    fn request_redraw(&self) {
-        self.needs_redraw.set(true);
-    }
-    fn size(&self) -> PhysicalSize {
-        let s = self.surface.borrow();
-        PhysicalSize::new(s.width(), s.height())
-    }
-}
+#[cfg(feature = "slint")]
+pub use slint_adapter::SolionWindowAdapter;

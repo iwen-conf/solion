@@ -3492,7 +3492,7 @@ dependencies = [
 
 [[package]]
 name = "solion"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "bytemuck",
  "fontique",
@@ -3503,6 +3503,13 @@ dependencies = [
  "slint",
  "thiserror 2.0.24",
  "tracing",
+]
+
+[[package]]
+name = "solion-capi"
+version = "0.4.0"
+dependencies = [
+ "solion",
 ]
 
 [[package]]

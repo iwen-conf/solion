@@ -1,11 +1,6 @@
-//! Wide SWAR/AVX2 `0xAARRGGBB` blending & Slint `TargetPixelBuffer` fast paths.
+//! Framework-agnostic wide SWAR/AVX2 `0xAARRGGBB` blending, `Canvas2d`, & optional Slint `TargetPixelBuffer`.
 
-use i_slint_core::api::{PhysicalPosition, PhysicalSize};
-use i_slint_core::{Brush, Color};
-use i_slint_renderer_software::{
-    DrawRectangleArgs, DrawTextureArgs, PhysicalRegion, PremultipliedRgbaColor, RenderingRotation,
-    TargetPixel, TargetPixelBuffer, TexturePixelFormat,
-};
+use crate::damage::Rect;
 
 #[repr(transparent)]
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
@@ -20,11 +15,133 @@ impl PixelArgb8888 {
     pub const fn as_u32(self) -> u32 {
         self.0
     }
+    #[inline(always)]
+    pub fn blend_premul(&mut self, c: PremulColor) {
+        if c.alpha == 0 {
+            return;
+        }
+        if c.alpha == 255 {
+            *self = Self::from_rgb_u8(c.red, c.green, c.blue);
+            return;
+        }
+        let (inv, rb, g) = pack_pm(c);
+        self.0 = swar_blend_premultiplied(self.0, inv, rb, g);
+    }
+}
+
+/// Framework-agnostic premultiplied RGBA color.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct PremulColor {
+    pub red: u8,
+    pub green: u8,
+    pub blue: u8,
+    pub alpha: u8,
+}
+
+impl PremulColor {
+    #[inline(always)]
+    pub const fn opaque(r: u8, g: u8, b: u8) -> Self {
+        Self {
+            red: r,
+            green: g,
+            blue: b,
+            alpha: 255,
+        }
+    }
+
+    #[inline(always)]
+    pub const fn from_rgba(r: u8, g: u8, b: u8, a: u8) -> Self {
+        if a == 255 {
+            return Self::opaque(r, g, b);
+        }
+        if a == 0 {
+            return Self {
+                red: 0,
+                green: 0,
+                blue: 0,
+                alpha: 0,
+            };
+        }
+        let a32 = a as u32;
+        Self {
+            red: div255(r as u32 * a32) as u8,
+            green: div255(g as u32 * a32) as u8,
+            blue: div255(b as u32 * a32) as u8,
+            alpha: a,
+        }
+    }
+
+    #[inline(always)]
+    pub const fn scale_alpha(self, alpha: u8) -> Self {
+        if alpha == 255 {
+            return self;
+        }
+        let a = alpha as u32;
+        Self {
+            red: div255(self.red as u32 * a) as u8,
+            green: div255(self.green as u32 * a) as u8,
+            blue: div255(self.blue as u32 * a) as u8,
+            alpha: div255(self.alpha as u32 * a) as u8,
+        }
+    }
+}
+
+/// Framework-agnostic clockwise panel rotation (`SOLION_ROTATION` / `SLINT_DISP2_ROTATION`).
+#[repr(u16)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Rotation {
+    #[default]
+    Deg0 = 0,
+    Deg90 = 90,
+    Deg180 = 180,
+    Deg270 = 270,
+}
+
+impl Rotation {
+    #[inline(always)]
+    pub const fn from_degrees(deg: u16) -> Self {
+        match deg {
+            90 => Self::Deg90,
+            180 => Self::Deg180,
+            270 => Self::Deg270,
+            _ => Self::Deg0,
+        }
+    }
+
+    #[inline(always)]
+    pub const fn degrees(self) -> u16 {
+        self as u16
+    }
+
+    pub fn from_env() -> Self {
+        let s = std::env::var("SOLION_ROTATION")
+            .or_else(|_| std::env::var("SLINT_DISP2_ROTATION"))
+            .unwrap_or_default();
+        match s.trim() {
+            "90" => Self::Deg90,
+            "180" => Self::Deg180,
+            "270" => Self::Deg270,
+            _ => Self::Deg0,
+        }
+    }
 }
 
 #[inline(always)]
 pub const fn div255(x: u32) -> u32 {
     (x + 128 + ((x + 128) >> 8)) >> 8
+}
+
+/// Converts a little-endian `[R, G, B, A]` (`0xAABBGGRR`) pixel word into opaque `0xffRRGGBB`.
+#[inline(always)]
+pub const fn rgba_word_to_argb(px: u32) -> u32 {
+    0xff00_0000 | (px & 0x0000_ff00) | ((px & 0x00ff_0000) >> 16) | ((px & 0x0000_00ff) << 16)
+}
+
+/// Converts a little-endian `[B, G, R, A]` (`0xAARRGGBB`) pixel word into opaque `0xffRRGGBB`.
+#[inline(always)]
+pub const fn bgra_word_to_argb(px: u32) -> u32 {
+    px | 0xff00_0000
 }
 
 #[inline(always)]
@@ -44,7 +161,7 @@ pub const fn swar_mix(dst: u32, src_rb: u32, src_g: u32, sa: u32) -> u32 {
 }
 
 #[inline(always)]
-fn pack_pm(c: PremultipliedRgbaColor) -> (u32, u32, u32) {
+fn pack_pm(c: PremulColor) -> (u32, u32, u32) {
     let (a, r, g, b) = (c.alpha, c.red, c.green, c.blue);
     let (r, g, b) = (r.min(a) as u32, g.min(a) as u32, b.min(a) as u32);
     ((u8::MAX - a) as u32, (r << 16) | b, g)
@@ -97,7 +214,7 @@ unsafe fn blend_avx2(s: &mut [PixelArgb8888], inv: u32, rb: u32, g: u32) {
     blend_4wide(tail, inv, rb, g);
 }
 
-fn blend_span(s: &mut [PixelArgb8888], inv: u32, rb: u32, g: u32) {
+pub(crate) fn blend_span(s: &mut [PixelArgb8888], inv: u32, rb: u32, g: u32) {
     #[cfg(target_arch = "x86_64")]
     if std::is_x86_feature_detected!("avx2") {
         unsafe { blend_avx2(s, inv, rb, g) };
@@ -106,57 +223,20 @@ fn blend_span(s: &mut [PixelArgb8888], inv: u32, rb: u32, g: u32) {
     blend_4wide(s, inv, rb, g);
 }
 
-impl TargetPixel for PixelArgb8888 {
-    fn from_rgb(r: u8, g: u8, b: u8) -> Self {
-        Self::from_rgb_u8(r, g, b)
+/// Blends a premultiplied color across `dst` using 8-wide AVX2 (`x86_64`) or 4-wide SWAR.
+pub fn blend_span_premul(dst: &mut [PixelArgb8888], c: PremulColor) {
+    if dst.is_empty() || c.alpha == 0 {
+        return;
     }
-    fn background() -> Self {
-        Self(0xff00_0000)
+    if c.alpha == 255 {
+        dst.fill(PixelArgb8888::from_rgb_u8(c.red, c.green, c.blue));
+        return;
     }
-    fn blend(&mut self, c: PremultipliedRgbaColor) {
-        if c.alpha == 0 {
-            return;
-        }
-        if c.alpha == 255 {
-            *self = Self::from_rgb_u8(c.red, c.green, c.blue);
-            return;
-        }
-        let (inv, rb, g) = pack_pm(c);
-        self.0 = swar_blend_premultiplied(self.0, inv, rb, g);
-    }
-    fn blend_slice(s: &mut [Self], c: PremultipliedRgbaColor) {
-        if s.is_empty() || c.alpha == 0 {
-            return;
-        }
-        if c.alpha == 255 {
-            s.fill(Self::from_rgb_u8(c.red, c.green, c.blue));
-            return;
-        }
-        let (inv, rb, g) = pack_pm(c);
-        blend_span(s, inv, rb, g);
-    }
+    let (inv, rb, g) = pack_pm(c);
+    blend_span(dst, inv, rb, g);
 }
 
-fn scale_c(c: Color, a: u8) -> PremultipliedRgbaColor {
-    if a == 255 {
-        return c.into();
-    }
-    Color::from_argb_u8(
-        ((c.alpha() as u16 * a as u16) / 255) as u8,
-        c.red(),
-        c.green(),
-        c.blue(),
-    )
-    .into()
-}
-fn box_of(p: PhysicalPosition, s: PhysicalSize) -> [i32; 4] {
-    [
-        p.x,
-        p.y,
-        p.x.saturating_add(s.width as i32),
-        p.y.saturating_add(s.height as i32),
-    ]
-}
+#[inline(always)]
 fn isect(a: [i32; 4], b: [i32; 4]) -> Option<[i32; 4]> {
     let r = [
         a[0].max(b[0]),
@@ -165,17 +245,6 @@ fn isect(a: [i32; 4], b: [i32; 4]) -> Option<[i32; 4]> {
         a[3].min(b[3]),
     ];
     (r[0] < r[2] && r[1] < r[3]).then_some(r)
-}
-fn hits(bx: [i32; 4], clip: &PhysicalRegion) -> bool {
-    let sz = clip.bounding_box_size();
-    sz.width > 0 && sz.height > 0 && isect(bx, box_of(clip.bounding_box_origin(), sz)).is_some()
-}
-
-pub struct SolionPixelBuffer<'a> {
-    pub pixels: &'a mut [PixelArgb8888],
-    pub stride: usize,
-    pub width: i32,
-    pub height: i32,
 }
 
 fn arc_edge(r: i32, dist_y: i32) -> (i32, i32, i32, i32) {
@@ -201,72 +270,53 @@ fn arc_edge(r: i32, dist_y: i32) -> (i32, i32, i32, i32) {
     (center, nx, first, end)
 }
 
-impl SolionPixelBuffer<'_> {
-    fn blend_aa(&mut self, x: i32, y: i32, pm: PremultipliedRgbaColor, cov: u32) {
-        if cov == 0 {
-            return;
+/// Framework-agnostic immediate 2D rasterizer over an `ARGB8888` surface buffer.
+pub struct Canvas2d<'a> {
+    pub pixels: &'a mut [PixelArgb8888],
+    pub stride: usize,
+    pub width: i32,
+    pub height: i32,
+}
+
+impl<'a> Canvas2d<'a> {
+    #[inline(always)]
+    pub fn new(pixels: &'a mut [PixelArgb8888], stride: usize, width: i32, height: i32) -> Self {
+        Self {
+            pixels,
+            stride,
+            width,
+            height,
         }
-        let c = PremultipliedRgbaColor {
-            alpha: ((pm.alpha as u32 * cov) / 255) as u8,
-            red: ((pm.red as u32 * cov) / 255) as u8,
-            green: ((pm.green as u32 * cov) / 255) as u8,
-            blue: ((pm.blue as u32 * cov) / 255) as u8,
-        };
-        self.pixels[y as usize * self.stride + x as usize].blend(c);
     }
 
-    fn draw_rounded_solid(
-        &mut self,
-        outer: [i32; 4],
-        rad: [i32; 4],
-        pm: PremultipliedRgbaColor,
-        clip: &PhysicalRegion,
-    ) {
-        let ([ox0, oy0, ox1, oy1], [tl, tr, br, bl]) = (outer, rad);
-        let (top_h, bot_h) = (tl.max(tr), bl.max(br));
-        if pm.alpha == 0 {
+    pub fn clear(&mut self, c: PremulColor) {
+        let px = PixelArgb8888::from_rgb_u8(c.red, c.green, c.blue);
+        if self.stride == self.width.max(0) as usize {
+            let len = (self.height.max(0) as usize * self.stride).min(self.pixels.len());
+            self.pixels[..len].fill(px);
             return;
         }
-        for (p, s) in clip.iter() {
-            let cr = box_of(p, s);
-            if top_h + bot_h < oy1 - oy0 {
-                self.fill_box([ox0, oy0 + top_h, ox1, oy1 - bot_h], cr, pm);
-            }
-            let (cy0, cy1) = (cr[1].max(0), cr[3].min(self.height));
-            let (cx0, cx1) = (cr[0].max(0), cr[2].min(self.width));
-            for y in (oy0..oy0 + top_h).chain(oy1 - bot_h..oy1) {
-                if y < cy0 || y >= cy1 {
-                    continue;
-                }
-                let (lr, rr, dy) = if y < oy0 + top_h {
-                    (tl, tr, y - oy0)
-                } else {
-                    (bl, br, oy1 - 1 - y)
-                };
-                let (lc, lnx, lf, le) = arc_edge(lr, dy);
-                let (rc, rnx, rf, re) = arc_edge(rr, dy);
-                for dx in lf..le {
-                    let px = ox0 + dx;
-                    if px >= cx0 && px < cx1 {
-                        let cov = (128 + (((dx * 16 + 8 - lc) * lnx) >> 9)).clamp(0, 255) as u32;
-                        self.blend_aa(px, y, pm, cov);
-                    }
-                }
-                if ox0 + le < ox1 - re {
-                    self.fill_box([ox0 + le, y, ox1 - re, y + 1], cr, pm);
-                }
-                for dx in rf..re {
-                    let px = ox1 - 1 - dx;
-                    if px >= cx0 && px < cx1 {
-                        let cov = (128 + (((dx * 16 + 8 - rc) * rnx) >> 9)).clamp(0, 255) as u32;
-                        self.blend_aa(px, y, pm, cov);
-                    }
-                }
+        let w = self.width.max(0) as usize;
+        for y in 0..self.height.max(0) as usize {
+            let row = y * self.stride;
+            if row + w <= self.pixels.len() {
+                self.pixels[row..row + w].fill(px);
             }
         }
     }
 
-    fn fill_box(&mut self, bx: [i32; 4], clip: [i32; 4], pm: PremultipliedRgbaColor) {
+    #[inline]
+    pub fn fill_rect(&mut self, rect: Rect, c: PremulColor) {
+        let bx = [
+            rect.x as i32,
+            rect.y as i32,
+            rect.x.saturating_add(rect.width) as i32,
+            rect.y.saturating_add(rect.height) as i32,
+        ];
+        self.fill_box_clipped(bx, [0, 0, self.width, self.height], c);
+    }
+
+    pub fn fill_box_clipped(&mut self, bx: [i32; 4], clip: [i32; 4], pm: PremulColor) {
         if pm.alpha == 0 {
             return;
         }
@@ -277,7 +327,7 @@ impl SolionPixelBuffer<'_> {
         };
         let (x0, y0, x1, y1) = (x0 as usize, y0 as usize, x1 as usize, y1 as usize);
         if x0 == 0 && x1 == self.width as usize && self.stride == x1 {
-            PixelArgb8888::blend_slice(&mut self.pixels[y0 * self.stride..y1 * self.stride], pm);
+            blend_span_premul(&mut self.pixels[y0 * self.stride..y1 * self.stride], pm);
             return;
         }
         let ((inv, rb, g), px) = (
@@ -293,228 +343,139 @@ impl SolionPixelBuffer<'_> {
             }
         }
     }
-}
 
-impl TargetPixelBuffer for SolionPixelBuffer<'_> {
-    type TargetPixel = PixelArgb8888;
-    fn line_slice(&mut self, y: usize) -> &mut [Self::TargetPixel] {
-        &mut self.pixels[y * self.stride..y * self.stride + self.width as usize]
-    }
-    fn num_lines(&self) -> usize {
-        self.height.max(0) as usize
-    }
-
-    fn fill_background(&mut self, brush: &Brush, region: &PhysicalRegion) -> bool {
-        let Brush::SolidColor(color) = brush else {
-            return false;
+    #[inline]
+    fn blend_aa(&mut self, x: i32, y: i32, pm: PremulColor, cov: u32) {
+        if cov == 0 {
+            return;
+        }
+        let c = PremulColor {
+            alpha: ((pm.alpha as u32 * cov) / 255) as u8,
+            red: ((pm.red as u32 * cov) / 255) as u8,
+            green: ((pm.green as u32 * cov) / 255) as u8,
+            blue: ((pm.blue as u32 * cov) / 255) as u8,
         };
-        let (mut bg, sz) = (PixelArgb8888::background(), region.bounding_box_size());
-        if sz.width == 0 || sz.height == 0 {
-            return true;
-        }
-        bg.blend((*color).into());
-        for (p, s) in region.iter() {
-            let Some([x0, y0, x1, y1]) = isect(box_of(p, s), [0, 0, self.width, self.height])
-            else {
-                continue;
-            };
-            for y in y0 as usize..y1 as usize {
-                self.pixels[y * self.stride + x0 as usize..y * self.stride + x1 as usize].fill(bg);
-            }
-        }
-        true
+        self.pixels[y as usize * self.stride + x as usize].blend_premul(c);
     }
 
-    fn draw_rectangle(&mut self, a: &DrawRectangleArgs, clip: &PhysicalRegion) -> bool {
-        if !a.x.is_finite()
-            || !a.y.is_finite()
-            || !a.width.is_finite()
-            || !a.height.is_finite()
-            || a.width <= 0.0
-            || a.height <= 0.0
-        {
-            return true;
+    pub fn draw_rounded_rect(&mut self, outer: [i32; 4], rad: [i32; 4], pm: PremulColor) {
+        self.draw_rounded_clipped(outer, rad, pm, [0, 0, self.width, self.height]);
+    }
+
+    pub fn draw_rounded_clipped(
+        &mut self,
+        outer: [i32; 4],
+        rad: [i32; 4],
+        pm: PremulColor,
+        cr: [i32; 4],
+    ) {
+        let ([ox0, oy0, ox1, oy1], [tl, tr, br, bl]) = (outer, rad);
+        let (top_h, bot_h) = (tl.max(tr), bl.max(br));
+        if pm.alpha == 0 {
+            return;
         }
-        let rads = [
-            a.top_left_radius,
-            a.top_right_radius,
-            a.bottom_right_radius,
-            a.bottom_left_radius,
-        ];
-        let rounded = rads.iter().any(|&r| r > 0.0);
-        let solid = matches!(a.background, Brush::SolidColor(_))
-            && (a.border_width <= 0.0 || matches!(a.border, Brush::SolidColor(_)));
-        if !solid {
-            return false;
+        if top_h + bot_h < oy1 - oy0 {
+            self.fill_box_clipped([ox0, oy0 + top_h, ox1, oy1 - bot_h], cr, pm);
         }
-        if rounded {
-            let ints = [
-                a.x, a.y, a.width, a.height, rads[0], rads[1], rads[2], rads[3],
-            ]
-            .iter()
-            .all(|v| v.is_finite() && v.fract() == 0.0);
-            if a.border_width <= 0.0 && ints {
-                let (ox0, oy0, w, h) = (a.x as i32, a.y as i32, a.width as i32, a.height as i32);
-                let [tl, tr, br, bl] = rads.map(|r| (r as i32).max(0));
-                if tl + tr <= w && bl + br <= w && tl.max(tr) + bl.max(br) <= h {
-                    if a.alpha == 0 || !hits([ox0, oy0, ox0 + w, oy0 + h], clip) {
-                        return true;
-                    }
-                    self.draw_rounded_solid(
-                        [ox0, oy0, ox0 + w, oy0 + h],
-                        [tl, tr, br, bl],
-                        scale_c(a.background.color(), a.alpha),
-                        clip,
-                    );
-                    return true;
+        let (cy0, cy1) = (cr[1].max(0), cr[3].min(self.height));
+        let (cx0, cx1) = (cr[0].max(0), cr[2].min(self.width));
+        for y in (oy0..oy0 + top_h).chain(oy1 - bot_h..oy1) {
+            if y < cy0 || y >= cy1 {
+                continue;
+            }
+            let (lr, rr, dy) = if y < oy0 + top_h {
+                (tl, tr, y - oy0)
+            } else {
+                (bl, br, oy1 - 1 - y)
+            };
+            let (lc, lnx, lf, le) = arc_edge(lr, dy);
+            let (rc, rnx, rf, re) = arc_edge(rr, dy);
+            for dx in lf..le {
+                let px = ox0 + dx;
+                if px >= cx0 && px < cx1 {
+                    let cov = (128 + (((dx * 16 + 8 - lc) * lnx) >> 9)).clamp(0, 255) as u32;
+                    self.blend_aa(px, y, pm, cov);
                 }
             }
-            return false;
+            if ox0 + le < ox1 - re {
+                self.fill_box_clipped([ox0 + le, y, ox1 - re, y + 1], cr, pm);
+            }
+            for dx in rf..re {
+                let px = ox1 - 1 - dx;
+                if px >= cx0 && px < cx1 {
+                    let cov = (128 + (((dx * 16 + 8 - rc) * rnx) >> 9)).clamp(0, 255) as u32;
+                    self.blend_aa(px, y, pm, cov);
+                }
+            }
         }
-        let [ox0, oy0, ox1, oy1] = [
-            a.x.round() as i32,
-            a.y.round() as i32,
-            (a.x + a.width).round() as i32,
-            (a.y + a.height).round() as i32,
-        ];
-        if a.alpha == 0 || !hits([ox0, oy0, ox1, oy1], clip) {
-            return true;
-        }
-        let (f, mut bd) = (
-            scale_c(a.background.color(), a.alpha),
-            scale_c(a.border.color(), a.alpha),
+    }
+
+    pub fn blit_alpha_mask(
+        &mut self,
+        dst: Rect,
+        mask: &[u8],
+        mask_stride: usize,
+        rgb: [u8; 3],
+        alpha: u8,
+    ) {
+        let (dx, dy) = (dst.x as i32, dst.y as i32);
+        let Some([x0, y0, x1, y1]) = isect(
+            [
+                dx,
+                dy,
+                dx.saturating_add(dst.width as i32),
+                dy.saturating_add(dst.height as i32),
+            ],
+            [0, 0, self.width, self.height],
+        ) else {
+            return;
+        };
+        let [r, g, b] = rgb;
+        let (op, rb) = (
+            PixelArgb8888::from_rgb_u8(r, g, b),
+            ((r as u32) << 16) | b as u32,
         );
-        let bw = if bd.alpha == 0 {
-            0
-        } else {
-            (a.border_width.max(0.0) as i16) as i32
-        };
-        if bw > 0 && bd.alpha < 255 {
-            let (ba, inv) = (bd.alpha as u16, 255 - bd.alpha as u16);
-            bd = PremultipliedRgbaColor {
-                red: (f.red as u16 * inv / 255) as u8 + bd.red,
-                green: (f.green as u16 * inv / 255) as u8 + bd.green,
-                blue: (f.blue as u16 * inv / 255) as u8 + bd.blue,
-                alpha: (f.alpha as u16 + ba - f.alpha as u16 * ba / 255) as u8,
-            };
-        }
-        let [ix0, iy0, ix1, iy1] = [
-            ox0.saturating_add(bw),
-            oy0.saturating_add(bw),
-            ox1.saturating_sub(bw),
-            oy1.saturating_sub(bw),
-        ];
-        for (p, s) in clip.iter() {
-            let cr = box_of(p, s);
-            self.fill_box([ix0, iy0, ix1, iy1], cr, f);
-            if bw > 0 && bd.alpha > 0 {
-                for strip in [
-                    [ox0, oy0, ox1, iy0],
-                    [ox0, iy1, ox1, oy1],
-                    [ox0, iy0, ix0, iy1],
-                    [ix1, iy0, ox1, iy1],
-                ] {
-                    self.fill_box(strip, cr, bd);
-                }
+        let (cw, sx0) = ((x1 - x0) as usize, (x0 - dx) as usize);
+        for y in y0..y1 {
+            let off = (y - dy) as usize * mask_stride + sx0;
+            if let Some(mrow) = mask.get(off..off + cw) {
+                let d0 = y as usize * self.stride + x0 as usize;
+                blit_alpha_row(
+                    &mut self.pixels[d0..d0 + cw],
+                    mrow,
+                    op,
+                    rb,
+                    g as u32,
+                    alpha as u32,
+                );
             }
         }
-        true
     }
 
-    fn draw_texture(&mut self, t: &DrawTextureArgs, clip: &PhysicalRegion) -> bool {
-        let src = t.source();
-        let bpp = match src.pixel_format {
-            TexturePixelFormat::AlphaMap => 1,
-            TexturePixelFormat::Rgb if t.colorize.is_none() => 3,
-            TexturePixelFormat::Rgba | TexturePixelFormat::RgbaPremultiplied
-                if t.colorize.is_none() =>
-            {
-                4
-            }
-            _ => return false,
+    pub fn blit_rgba(&mut self, dx: i32, dy: i32, w: usize, h: usize, src: &[u8], stride_b: usize) {
+        let Some([x0, y0, x1, y1]) = isect(
+            [
+                dx,
+                dy,
+                dx.saturating_add(w as i32),
+                dy.saturating_add(h as i32),
+            ],
+            [0, 0, self.width, self.height],
+        ) else {
+            return;
         };
-        if t.rotation != RenderingRotation::NoRotation
-            || t.tiling.is_some()
-            || src.width as usize != t.dst_width
-            || src.height as usize != t.dst_height
-        {
-            return false;
-        }
-        let (dx0, dy0) = (t.dst_x as i32, t.dst_y as i32);
-        let dbox = [
-            dx0,
-            dy0,
-            dx0.saturating_add(t.dst_width as i32),
-            dy0.saturating_add(t.dst_height as i32),
-        ];
-        if t.alpha == 0 || !hits(dbox, clip) {
-            return true;
-        }
-        let c = t.colorize.unwrap_or_default();
-        for (p, s) in clip.iter() {
-            let Some([x0, y0, x1, y1]) =
-                isect(dbox, box_of(p, s)).and_then(|r| isect(r, [0, 0, self.width, self.height]))
-            else {
+        let (cw, sx0) = ((x1 - x0) as usize, (x0 - dx) as usize * 4);
+        for y in y0..y1 {
+            let off = (y - dy) as usize * stride_b + sx0;
+            let Some(row) = src.get(off..off + cw * 4) else {
                 continue;
             };
-            let (w, sx0) = ((x1 - x0) as usize, (x0 - dx0) as usize * bpp);
-            for y in y0..y1 {
-                let off = (y - dy0) as usize * src.byte_stride + sx0;
-                if let Some(row) = src.data.get(off..off + w * bpp) {
-                    blit_tex_row(
-                        src.pixel_format,
-                        &mut self.pixels[y as usize * self.stride + x0 as usize..][..w],
-                        row,
-                        c,
-                        t.alpha,
-                    );
-                }
-            }
-        }
-        true
-    }
-}
-
-fn blit_tex_row(
-    fmt: TexturePixelFormat,
-    dst: &mut [PixelArgb8888],
-    src: &[u8],
-    c: Color,
-    alpha: u8,
-) {
-    match fmt {
-        TexturePixelFormat::AlphaMap => {
-            let op = PixelArgb8888::from_rgb_u8(c.red(), c.green(), c.blue());
-            blit_alpha_row(
-                dst,
-                src,
-                op,
-                ((c.red() as u32) << 16) | c.blue() as u32,
-                c.green() as u32,
-                alpha as u32,
-            );
-        }
-        TexturePixelFormat::Rgb => {
-            for (d, s) in dst.iter_mut().zip(src.as_chunks::<3>().0) {
-                if alpha == 255 {
-                    *d = PixelArgb8888::from_rgb_u8(s[0], s[1], s[2]);
-                } else {
-                    d.0 = swar_mix(
-                        d.0,
-                        ((s[0] as u32) << 16) | s[2] as u32,
-                        s[1] as u32,
-                        alpha as u32,
-                    );
-                }
-            }
-        }
-        TexturePixelFormat::Rgba => {
-            for (d, s) in dst.iter_mut().zip(src.as_chunks::<4>().0) {
-                let sa = if alpha == 255 {
-                    s[3] as u32
-                } else {
-                    div255(s[3] as u32 * alpha as u32)
-                };
+            let d0 = y as usize * self.stride + x0 as usize;
+            for (d, s) in self.pixels[d0..d0 + cw]
+                .iter_mut()
+                .zip(row.as_chunks::<4>().0)
+            {
+                let sa = s[3] as u32;
                 if sa == 255 {
                     *d = PixelArgb8888::from_rgb_u8(s[0], s[1], s[2]);
                 } else if sa > 0 {
@@ -522,31 +483,6 @@ fn blit_tex_row(
                 }
             }
         }
-        TexturePixelFormat::RgbaPremultiplied => {
-            for (d, s) in dst.iter_mut().zip(src.as_chunks::<4>().0) {
-                if s[3] == 0 {
-                    continue;
-                }
-                let pm = if alpha == 255 {
-                    PremultipliedRgbaColor {
-                        red: s[0],
-                        green: s[1],
-                        blue: s[2],
-                        alpha: s[3],
-                    }
-                } else {
-                    let a = alpha as u32;
-                    PremultipliedRgbaColor {
-                        red: div255(s[0] as u32 * a) as u8,
-                        green: div255(s[1] as u32 * a) as u8,
-                        blue: div255(s[2] as u32 * a) as u8,
-                        alpha: div255(s[3] as u32 * a) as u8,
-                    }
-                };
-                d.blend(pm);
-            }
-        }
-        _ => {}
     }
 }
 
@@ -588,11 +524,372 @@ pub fn blit_alpha_row(
     }
 }
 
+#[cfg(feature = "slint")]
+mod slint_adapter {
+    use super::*;
+    use i_slint_core::api::{PhysicalPosition, PhysicalSize};
+    use i_slint_core::{Brush, Color};
+    use i_slint_renderer_software::{
+        DrawRectangleArgs, DrawTextureArgs, PhysicalRegion, PremultipliedRgbaColor,
+        RenderingRotation, TargetPixel, TargetPixelBuffer, TexturePixelFormat,
+    };
+
+    impl From<PremultipliedRgbaColor> for PremulColor {
+        #[inline(always)]
+        fn from(c: PremultipliedRgbaColor) -> Self {
+            Self {
+                red: c.red,
+                green: c.green,
+                blue: c.blue,
+                alpha: c.alpha,
+            }
+        }
+    }
+
+    impl From<RenderingRotation> for Rotation {
+        #[inline(always)]
+        fn from(r: RenderingRotation) -> Self {
+            match r {
+                RenderingRotation::Rotate90 => Self::Deg90,
+                RenderingRotation::Rotate180 => Self::Deg180,
+                RenderingRotation::Rotate270 => Self::Deg270,
+                _ => Self::Deg0,
+            }
+        }
+    }
+
+    impl From<Rotation> for RenderingRotation {
+        #[inline(always)]
+        fn from(r: Rotation) -> Self {
+            match r {
+                Rotation::Deg90 => Self::Rotate90,
+                Rotation::Deg180 => Self::Rotate180,
+                Rotation::Deg270 => Self::Rotate270,
+                Rotation::Deg0 => Self::NoRotation,
+            }
+        }
+    }
+
+    impl TargetPixel for PixelArgb8888 {
+        fn from_rgb(r: u8, g: u8, b: u8) -> Self {
+            Self::from_rgb_u8(r, g, b)
+        }
+        fn background() -> Self {
+            Self(0xff00_0000)
+        }
+        fn blend(&mut self, c: PremultipliedRgbaColor) {
+            self.blend_premul(c.into());
+        }
+        fn blend_slice(s: &mut [Self], c: PremultipliedRgbaColor) {
+            blend_span_premul(s, c.into());
+        }
+    }
+
+    fn scale_c(c: Color, a: u8) -> PremulColor {
+        if a == 255 {
+            let pm: PremultipliedRgbaColor = c.into();
+            return pm.into();
+        }
+        let pm: PremultipliedRgbaColor = Color::from_argb_u8(
+            ((c.alpha() as u16 * a as u16) / 255) as u8,
+            c.red(),
+            c.green(),
+            c.blue(),
+        )
+        .into();
+        pm.into()
+    }
+
+    fn box_of(p: PhysicalPosition, s: PhysicalSize) -> [i32; 4] {
+        [
+            p.x,
+            p.y,
+            p.x.saturating_add(s.width as i32),
+            p.y.saturating_add(s.height as i32),
+        ]
+    }
+
+    fn hits(bx: [i32; 4], clip: &PhysicalRegion) -> bool {
+        let sz = clip.bounding_box_size();
+        sz.width > 0 && sz.height > 0 && isect(bx, box_of(clip.bounding_box_origin(), sz)).is_some()
+    }
+
+    /// Slint `TargetPixelBuffer` delegating directly to `Canvas2d` SWAR/AVX2 fast paths.
+    pub struct SolionPixelBuffer<'a> {
+        pub pixels: &'a mut [PixelArgb8888],
+        pub stride: usize,
+        pub width: i32,
+        pub height: i32,
+    }
+
+    impl SolionPixelBuffer<'_> {
+        fn canvas(&mut self) -> Canvas2d<'_> {
+            Canvas2d::new(self.pixels, self.stride, self.width, self.height)
+        }
+    }
+
+    impl TargetPixelBuffer for SolionPixelBuffer<'_> {
+        type TargetPixel = PixelArgb8888;
+        fn line_slice(&mut self, y: usize) -> &mut [Self::TargetPixel] {
+            &mut self.pixels[y * self.stride..y * self.stride + self.width as usize]
+        }
+        fn num_lines(&self) -> usize {
+            self.height.max(0) as usize
+        }
+
+        fn fill_background(&mut self, brush: &Brush, region: &PhysicalRegion) -> bool {
+            let Brush::SolidColor(color) = brush else {
+                return false;
+            };
+            let (mut bg, sz) = (PixelArgb8888::background(), region.bounding_box_size());
+            if sz.width == 0 || sz.height == 0 {
+                return true;
+            }
+            bg.blend((*color).into());
+            for (p, s) in region.iter() {
+                let Some([x0, y0, x1, y1]) = isect(box_of(p, s), [0, 0, self.width, self.height])
+                else {
+                    continue;
+                };
+                for y in y0 as usize..y1 as usize {
+                    self.pixels[y * self.stride + x0 as usize..y * self.stride + x1 as usize]
+                        .fill(bg);
+                }
+            }
+            true
+        }
+
+        fn draw_rectangle(&mut self, a: &DrawRectangleArgs, clip: &PhysicalRegion) -> bool {
+            if !a.x.is_finite()
+                || !a.y.is_finite()
+                || !a.width.is_finite()
+                || !a.height.is_finite()
+                || a.width <= 0.0
+                || a.height <= 0.0
+            {
+                return true;
+            }
+            let rads = [
+                a.top_left_radius,
+                a.top_right_radius,
+                a.bottom_right_radius,
+                a.bottom_left_radius,
+            ];
+            let rounded = rads.iter().any(|&r| r > 0.0);
+            let solid = matches!(a.background, Brush::SolidColor(_))
+                && (a.border_width <= 0.0 || matches!(a.border, Brush::SolidColor(_)));
+            if !solid {
+                return false;
+            }
+            if rounded {
+                let ints = [
+                    a.x, a.y, a.width, a.height, rads[0], rads[1], rads[2], rads[3],
+                ]
+                .iter()
+                .all(|v| v.is_finite() && v.fract() == 0.0);
+                if a.border_width <= 0.0 && ints {
+                    let (ox0, oy0, w, h) =
+                        (a.x as i32, a.y as i32, a.width as i32, a.height as i32);
+                    let [tl, tr, br, bl] = rads.map(|r| (r as i32).max(0));
+                    if tl + tr <= w && bl + br <= w && tl.max(tr) + bl.max(br) <= h {
+                        if a.alpha == 0 || !hits([ox0, oy0, ox0 + w, oy0 + h], clip) {
+                            return true;
+                        }
+                        let pm = scale_c(a.background.color(), a.alpha);
+                        let mut cv = self.canvas();
+                        for (p, s) in clip.iter() {
+                            cv.draw_rounded_clipped(
+                                [ox0, oy0, ox0 + w, oy0 + h],
+                                [tl, tr, br, bl],
+                                pm,
+                                box_of(p, s),
+                            );
+                        }
+                        return true;
+                    }
+                }
+                return false;
+            }
+            let [ox0, oy0, ox1, oy1] = [
+                a.x.round() as i32,
+                a.y.round() as i32,
+                (a.x + a.width).round() as i32,
+                (a.y + a.height).round() as i32,
+            ];
+            if a.alpha == 0 || !hits([ox0, oy0, ox1, oy1], clip) {
+                return true;
+            }
+            let (f, mut bd) = (
+                scale_c(a.background.color(), a.alpha),
+                scale_c(a.border.color(), a.alpha),
+            );
+            let bw = if bd.alpha == 0 {
+                0
+            } else {
+                (a.border_width.max(0.0) as i16) as i32
+            };
+            if bw > 0 && bd.alpha < 255 {
+                let (ba, inv) = (bd.alpha as u16, 255 - bd.alpha as u16);
+                bd = PremulColor {
+                    red: (f.red as u16 * inv / 255) as u8 + bd.red,
+                    green: (f.green as u16 * inv / 255) as u8 + bd.green,
+                    blue: (f.blue as u16 * inv / 255) as u8 + bd.blue,
+                    alpha: (f.alpha as u16 + ba - f.alpha as u16 * ba / 255) as u8,
+                };
+            }
+            let [ix0, iy0, ix1, iy1] = [
+                ox0.saturating_add(bw),
+                oy0.saturating_add(bw),
+                ox1.saturating_sub(bw),
+                oy1.saturating_sub(bw),
+            ];
+            let mut cv = self.canvas();
+            for (p, s) in clip.iter() {
+                let cr = box_of(p, s);
+                cv.fill_box_clipped([ix0, iy0, ix1, iy1], cr, f);
+                if bw > 0 && bd.alpha > 0 {
+                    for strip in [
+                        [ox0, oy0, ox1, iy0],
+                        [ox0, iy1, ox1, oy1],
+                        [ox0, iy0, ix0, iy1],
+                        [ix1, iy0, ox1, iy1],
+                    ] {
+                        cv.fill_box_clipped(strip, cr, bd);
+                    }
+                }
+            }
+            true
+        }
+
+        fn draw_texture(&mut self, t: &DrawTextureArgs, clip: &PhysicalRegion) -> bool {
+            let src = t.source();
+            let bpp = match src.pixel_format {
+                TexturePixelFormat::AlphaMap => 1,
+                TexturePixelFormat::Rgb if t.colorize.is_none() => 3,
+                TexturePixelFormat::Rgba | TexturePixelFormat::RgbaPremultiplied
+                    if t.colorize.is_none() =>
+                {
+                    4
+                }
+                _ => return false,
+            };
+            if t.rotation != RenderingRotation::NoRotation
+                || t.tiling.is_some()
+                || src.width as usize != t.dst_width
+                || src.height as usize != t.dst_height
+            {
+                return false;
+            }
+            let (dx0, dy0) = (t.dst_x as i32, t.dst_y as i32);
+            let dbox = [
+                dx0,
+                dy0,
+                dx0.saturating_add(t.dst_width as i32),
+                dy0.saturating_add(t.dst_height as i32),
+            ];
+            if t.alpha == 0 || !hits(dbox, clip) {
+                return true;
+            }
+            let c = t.colorize.unwrap_or_default();
+            for (p, s) in clip.iter() {
+                let Some([x0, y0, x1, y1]) = isect(dbox, box_of(p, s))
+                    .and_then(|r| isect(r, [0, 0, self.width, self.height]))
+                else {
+                    continue;
+                };
+                let (w, sx0) = ((x1 - x0) as usize, (x0 - dx0) as usize * bpp);
+                for y in y0..y1 {
+                    let off = (y - dy0) as usize * src.byte_stride + sx0;
+                    if let Some(row) = src.data.get(off..off + w * bpp) {
+                        blit_tex_row(
+                            src.pixel_format,
+                            &mut self.pixels[y as usize * self.stride + x0 as usize..][..w],
+                            row,
+                            c,
+                            t.alpha,
+                        );
+                    }
+                }
+            }
+            true
+        }
+    }
+
+    fn blit_tex_row(
+        fmt: TexturePixelFormat,
+        dst: &mut [PixelArgb8888],
+        src: &[u8],
+        c: Color,
+        alpha: u8,
+    ) {
+        match fmt {
+            TexturePixelFormat::AlphaMap => {
+                let op = PixelArgb8888::from_rgb_u8(c.red(), c.green(), c.blue());
+                blit_alpha_row(
+                    dst,
+                    src,
+                    op,
+                    ((c.red() as u32) << 16) | c.blue() as u32,
+                    c.green() as u32,
+                    alpha as u32,
+                );
+            }
+            TexturePixelFormat::Rgb => {
+                for (d, s) in dst.iter_mut().zip(src.as_chunks::<3>().0) {
+                    if alpha == 255 {
+                        *d = PixelArgb8888::from_rgb_u8(s[0], s[1], s[2]);
+                    } else {
+                        d.0 = swar_mix(
+                            d.0,
+                            ((s[0] as u32) << 16) | s[2] as u32,
+                            s[1] as u32,
+                            alpha as u32,
+                        );
+                    }
+                }
+            }
+            TexturePixelFormat::Rgba => {
+                for (d, s) in dst.iter_mut().zip(src.as_chunks::<4>().0) {
+                    let sa = if alpha == 255 {
+                        s[3] as u32
+                    } else {
+                        div255(s[3] as u32 * alpha as u32)
+                    };
+                    if sa == 255 {
+                        *d = PixelArgb8888::from_rgb_u8(s[0], s[1], s[2]);
+                    } else if sa > 0 {
+                        d.0 = swar_mix(d.0, ((s[0] as u32) << 16) | s[2] as u32, s[1] as u32, sa);
+                    }
+                }
+            }
+            TexturePixelFormat::RgbaPremultiplied => {
+                for (d, s) in dst.iter_mut().zip(src.as_chunks::<4>().0) {
+                    if s[3] == 0 {
+                        continue;
+                    }
+                    let pm = PremulColor {
+                        red: s[0],
+                        green: s[1],
+                        blue: s[2],
+                        alpha: s[3],
+                    }
+                    .scale_alpha(alpha);
+                    d.blend_premul(pm);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(feature = "slint")]
+pub use slint_adapter::SolionPixelBuffer;
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn ref_blend(dst: u32, c: PremultipliedRgbaColor) -> u32 {
+    fn ref_blend(dst: u32, c: PremulColor) -> u32 {
         if c.alpha == 0 {
             return dst;
         }
@@ -616,33 +913,33 @@ mod tests {
         }
         for a in 0u8..=255 {
             for &dst in &[0xff00_0000, 0xffff_ffff, 0xfffe_01ff, 0xff01_80fe] {
-                let c = PremultipliedRgbaColor {
+                let c = PremulColor {
                     red: a / 2,
                     green: a / 3,
                     blue: a,
                     alpha: a,
                 };
                 let mut px = PixelArgb8888(dst);
-                px.blend(c);
+                px.blend_premul(c);
                 assert_eq!(px.0, ref_blend(dst, c));
             }
         }
         let (mut over, bad) = (
             PixelArgb8888(0xfffe_01ff),
-            PremultipliedRgbaColor {
+            PremulColor {
                 red: 255,
                 green: 255,
                 blue: 255,
                 alpha: 10,
             },
         );
-        over.blend(bad);
+        over.blend_premul(bad);
         assert_eq!(over.0, ref_blend(0xfffe_01ff, bad));
     }
 
     #[test]
     fn blend_slice_4wide_matches_scalar_and_alpha_row_skips_zeros() {
-        let c = PremultipliedRgbaColor {
+        let c = PremulColor {
             red: 90,
             green: 40,
             blue: 120,
@@ -660,8 +957,8 @@ mod tests {
                 })
                 .collect();
             let (mut a, mut b) = (base.clone(), base);
-            PixelArgb8888::blend_slice(&mut a, c);
-            b.iter_mut().for_each(|p| p.blend(c));
+            blend_span_premul(&mut a, c);
+            b.iter_mut().for_each(|p| p.blend_premul(c));
             assert_eq!(a, b, "len={len}");
         }
         let (mut dst, mut mask) = (vec![PixelArgb8888(0xff10_2030); 20], vec![0u8; 20]);
@@ -680,5 +977,9 @@ mod tests {
                 && dst[9].0 != 0xff10_2030
                 && dst[17].0 == 0xffff_0000
         );
+        let rgba = u32::from_le_bytes([0x12, 0x34, 0x56, 0x78]);
+        assert_eq!(rgba_word_to_argb(rgba), 0xff12_3456);
+        let bgra = u32::from_le_bytes([0x56, 0x34, 0x12, 0x78]);
+        assert_eq!(bgra_word_to_argb(bgra), 0xff12_3456);
     }
 }

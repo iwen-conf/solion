@@ -1,27 +1,55 @@
+[workspace]
+members = [".", "bindings/mygo/native"]
+resolver = "3"
+
 [package]
 name = "solion"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.95"
-description = "Sunxi Disp2 + ION DMA-BUF platform backend for Slint with CPUI-style SWAR pixel blending (zero linuxfb)"
+description = "Universal Sunxi Disp2 + ION/dma-heap + DRM/KMS embedded display, SWAR/SIMD 2D, and evdev input engine for Mygo, Slint, and C/Go/Rust UIs (zero linuxfb)"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/iwen-conf/solion"
 readme = "README.md"
-keywords = ["slint", "sunxi", "allwinner", "t113", "embedded"]
+keywords = ["embedded", "sunxi", "allwinner", "mygo", "slint"]
 categories = ["embedded", "gui", "rendering"]
+
+[features]
+default = ["slint", "capi"]
+slint = ["dep:i-slint-core", "dep:i-slint-renderer-software", "dep:fontique"]
+capi = []
 
 [dependencies]
 bytemuck = { version = "1.25.2", features = ["derive"] }
-i-slint-core = { version = "=1.19.1", features = ["std"] }
-i-slint-renderer-software = { version = "=1.19.1", features = ["std", "path", "experimental"] }
 libc = "0.2"
 memmap2 = "0.9"
 thiserror = "2"
 tracing = "0.1"
+i-slint-core = { version = "=1.19.1", features = ["std"], optional = true }
+i-slint-renderer-software = { version = "=1.19.1", features = ["std", "path", "experimental"], optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # Matches Slint 1.19.1's fontique 0.12.0; enables runtime dlopen so musl cross-builds need no pkg-config/libfontconfig-dev.
-fontique = { version = "0.12.0", default-features = false, features = ["std", "system", "fontconfig-dlopen"] }
+fontique = { version = "0.12.0", default-features = false, features = ["std", "system", "fontconfig-dlopen"], optional = true }
 
 [dev-dependencies]
 slint = { version = "=1.19.1", default-features = false, features = ["compat-1-2", "std", "renderer-software"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# Keeps `cargo test --no-default-features --all-targets` free of pkg-config/libfontconfig-dev without polluting normal deps.
+fontique = { version = "0.12.0", default-features = false, features = ["std", "system", "fontconfig-dlopen"] }
+
+[[example]]
+name = "t113_bench"
+path = "examples/t113_bench.rs"
+required-features = ["slint"]
+
+[[test]]
+name = "direct_dmabuf_pipeline"
+path = "tests/direct_dmabuf_pipeline.rs"
+required-features = ["slint"]
+
+[[test]]
+name = "headless_pipeline"
+path = "tests/headless_pipeline.rs"
+required-features = ["slint"]

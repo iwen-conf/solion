@@ -1,7 +1,7 @@
 //! Exact rational Bresenham 60.00 Hz frame pacer & nanosecond `ppoll` sleeper.
 
 #[derive(Debug)]
-pub(crate) struct FramePacer {
+pub struct FramePacer {
     fps: u64,
     period_ns: u64,
     rem_step: u64,
@@ -11,7 +11,7 @@ pub(crate) struct FramePacer {
 }
 
 impl FramePacer {
-    pub(crate) fn with_fps(fps: u32) -> Self {
+    pub fn with_fps(fps: u32) -> Self {
         let fps = u64::from(fps.max(1));
         Self {
             fps,
@@ -33,17 +33,17 @@ impl FramePacer {
         }
     }
 
-    pub(crate) fn mark_pending(&mut self, on: bool) {
+    pub fn mark_pending(&mut self, on: bool) {
         if on {
             self.pending = true;
         }
     }
 
-    pub(crate) fn should_render(&self, now: u64) -> bool {
+    pub fn should_render(&self, now: u64) -> bool {
         self.pending && self.next_ns.is_none_or(|d| now >= d)
     }
 
-    pub(crate) fn on_rendered(&mut self, now: u64, more: bool) {
+    pub fn on_rendered(&mut self, now: u64, more: bool) {
         self.pending = more;
         if !more {
             self.next_ns = None;
@@ -60,7 +60,7 @@ impl FramePacer {
         });
     }
 
-    pub(crate) fn poll_timeout_ns(&self, now: u64, timer_ns: Option<u64>) -> Option<u64> {
+    pub fn poll_timeout_ns(&self, now: u64, timer_ns: Option<u64>) -> Option<u64> {
         let f_ns = self.pending.then_some(self.next_ns).flatten();
         let dl = match (timer_ns, f_ns) {
             (Some(t), Some(f)) => Some(t.min(f)),
@@ -71,7 +71,7 @@ impl FramePacer {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn wait_fds(fds: &mut [libc::pollfd], timeout_ns: Option<u64>) -> libc::c_int {
+pub fn wait_fds(fds: &mut [libc::pollfd], timeout_ns: Option<u64>) -> libc::c_int {
     let ts = timeout_ns.map(|ns| libc::timespec {
         tv_sec: (ns / 1_000_000_000) as _,
         tv_nsec: (ns % 1_000_000_000) as _,
@@ -99,7 +99,7 @@ pub(crate) fn wait_fds(fds: &mut [libc::pollfd], timeout_ns: Option<u64>) -> lib
 }
 
 #[cfg(not(target_os = "linux"))]
-pub(crate) fn wait_fds(fds: &mut [libc::pollfd], timeout_ns: Option<u64>) -> libc::c_int {
+pub fn wait_fds(fds: &mut [libc::pollfd], timeout_ns: Option<u64>) -> libc::c_int {
     let ms = match timeout_ns {
         None => -1,
         Some(0) => 0,

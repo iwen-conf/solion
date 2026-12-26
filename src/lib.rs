@@ -1,13 +1,15 @@
-//! **Solion** — Sunxi Disp2 + ION DMA-BUF platform backend for Slint (`zero linuxfb`).
+//! **Solion** — Universal embedded Linux 5.x / Allwinner T113 & A133 display, zero-copy
+//! compositor, SWAR/SIMD 2D raster, 60.00 Hz pacer, and pure-`libc` `evdev` input engine.
 //!
-//! Direct `/dev/disp` + `/dev/ion` cached DMA-BUF double buffering, `TargetPixelBuffer` fast
-//! paths, 8-wide AVX2 / 4-wide SWAR blending, zero-heap stack damage regions, phase-locked
-//! 60 Hz pacing, and pure-`libc` evdev input.
+//! Framework-agnostic core (`default-features = false`) with decoupled first-class adapters for:
+//! - **`Mygo`** (zero-CGO `purego` C-ABI via `solion-capi` / `bindings/mygo`)
+//! - **`Slint =1.19.1`** (`feature = "slint"`, enabled by default)
+//! - **Custom Rust / C / C++ / Zig UIs** via [`FrameComposer`], [`Canvas2d`], [`SolionRunner`], and [`capi`].
 
-use i_slint_core::api::PlatformError;
-use i_slint_core::platform::SetPlatformError;
 use thiserror::Error;
 
+#[cfg(feature = "capi")]
+pub mod capi;
 pub mod cursor;
 pub mod damage;
 pub mod disp2;
@@ -16,19 +18,35 @@ pub mod input;
 pub mod linux_backends;
 pub mod pixel;
 pub mod platform;
-mod scheduler;
+pub mod scheduler;
 pub mod window;
 
+pub use damage::{DamageRegion, LogicalPoint, Point, Rect};
 pub use disp2::{
     Disp2Config, Disp2Display, Disp2Info, DisplayBackend, DisplaySurface, HeadlessDisplay,
     open_display,
 };
-pub use i_slint_renderer_software::RenderingRotation;
-pub use input::{InputConfig, RawInputEvent, TouchCalibration, pointer_held};
+pub use input::{
+    InputConfig, InputEvent, InputManager, KeyCode, PointerButton, PointerSource, RawInputEvent,
+    TouchCalibration, pointer_held,
+};
 pub use linux_backends::{DrmDumbDisplay, FbFormat, LinuxFbFallbackDisplay};
-pub use pixel::{PixelArgb8888, SolionPixelBuffer, div255, swar_blend_premultiplied, swar_mix};
+pub use pixel::{
+    Canvas2d, PixelArgb8888, PremulColor, Rotation, bgra_word_to_argb, blend_span_premul,
+    blit_alpha_row, div255, rgba_word_to_argb, swar_blend_premultiplied, swar_mix,
+};
+pub use platform::{SolionConfig, SolionRunner, SolionWaker};
+pub use scheduler::{FramePacer, wait_fds};
+pub use window::{FrameComposer, FrameTelemetry, PresentMode, last_telemetry};
+
+#[cfg(feature = "slint")]
+pub use i_slint_renderer_software::RenderingRotation;
+#[cfg(feature = "slint")]
+pub use pixel::SolionPixelBuffer;
+#[cfg(feature = "slint")]
 pub use platform::{SolionPlatform, SolionPlatformBuilder};
-pub use window::{FrameTelemetry, PresentMode, SolionWindowAdapter, last_telemetry};
+#[cfg(feature = "slint")]
+pub use window::SolionWindowAdapter;
 
 #[derive(Debug, Error)]
 pub enum Error {
@@ -36,24 +54,28 @@ pub enum Error {
     Io(#[from] std::io::Error),
     #[error("Sunxi Disp2/ION error: {0}")]
     Disp2(String),
+    #[cfg(feature = "slint")]
     #[error("Slint platform error: {0}")]
-    SlintPlatform(#[from] PlatformError),
+    SlintPlatform(#[from] i_slint_core::api::PlatformError),
+    #[cfg(feature = "slint")]
     #[error("Failed to install Slint platform: {0}")]
-    SetPlatform(#[from] SetPlatformError),
+    SetPlatform(#[from] i_slint_core::platform::SetPlatformError),
     #[error("Solion backend error: {0}")]
     Other(String),
 }
 
-impl From<Error> for PlatformError {
+#[cfg(feature = "slint")]
+impl From<Error> for i_slint_core::api::PlatformError {
     fn from(value: Error) -> Self {
         match value {
             Error::SlintPlatform(err) => err,
-            other => PlatformError::Other(other.to_string()),
+            other => i_slint_core::api::PlatformError::Other(other.to_string()),
         }
     }
 }
 
 /// Initializes Solion with default Allwinner T113 settings and installs it as Slint's platform.
+#[cfg(feature = "slint")]
 pub fn init() -> Result<(), Error> {
     i_slint_core::platform::set_platform(Box::new(SolionPlatform::new()?))?;
     Ok(())

@@ -1,0 +1,15 @@
+[package]
+name = "solion-capi"
+version = "0.4.0"
+edition = "2024"
+rust-version = "1.95"
+description = "Zero-Slint C-ABI shared/static library for Solion (Mygo purego, Go, C/C++, Zig)"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/iwen-conf/solion"
+
+[lib]
+name = "solion"
+crate-type = ["cdylib", "staticlib"]
+
+[dependencies]
+solion = { path = "../../..", default-features = false, features = ["capi"] }
